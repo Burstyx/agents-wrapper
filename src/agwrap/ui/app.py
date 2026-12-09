@@ -26,7 +26,7 @@ from agwrap.git_diff import (
     unstage_file,
 )
 from agwrap.session import ACTIVE_STATES, AgentSession, AgentState
-from agwrap.ui.ascii_fx import AsciiAtmosphere
+from agwrap.ui.ascii_fx import AtmosphericRichLog
 from agwrap.ui.widgets import (
     AgentLauncherModal,
     CommandInput,
@@ -249,8 +249,7 @@ class AgWrapApp(App[None]):
         yield StatusBanner(id="status-banner")
         with Horizontal(id="workspace"):
             with Vertical(id="stream-pane"):
-                yield AsciiAtmosphere(id="ascii-fx")
-                yield RichLog(
+                yield AtmosphericRichLog(
                     id="agent-stream",
                     highlight=False,
                     markup=False,
@@ -393,13 +392,11 @@ class AgWrapApp(App[None]):
         self._active_session_id = session_id
         target.unread = False
 
-        stream = self.query_one("#agent-stream", RichLog)
+        stream = self.query_one("#agent-stream", AtmosphericRichLog)
         stream.clear()
         for entry in target.entries:
             stream.write(entry)
-
-        fx = self.query_one("#ascii-fx", AsciiAtmosphere)
-        fx.set_agent_state(
+        stream.set_agent_state(
             target.state,
             detail=target.state_detail,
             instant=(target.state not in ACTIVE_STATES),
@@ -478,17 +475,17 @@ class AgWrapApp(App[None]):
             if panels:
                 panels.first(ThinkingPanel).sync_from_session(session)
         elif kind == "state":
-            fxs = self.query("#ascii-fx")
-            if fxs:
-                fxs.first(AsciiAtmosphere).set_agent_state(
+            streams = self.query("#agent-stream")
+            if streams:
+                streams.first(AtmosphericRichLog).set_agent_state(
                     session.state,
                     detail=session.state_detail,
                 )
             self._update_banner()
         elif kind == "permission":
-            fxs = self.query("#ascii-fx")
-            if fxs:
-                fxs.first(AsciiAtmosphere).set_agent_state(
+            streams = self.query("#agent-stream")
+            if streams:
+                streams.first(AtmosphericRichLog).set_agent_state(
                     AgentState.PERMISSION,
                     detail=session.state_detail,
                 )
@@ -1012,10 +1009,9 @@ class AgWrapApp(App[None]):
             if self.sessions:
                 await self._switch_and_focus(self.sessions[0].id)
             else:
-                self.query_one("#agent-stream", RichLog).clear()
-                self.query_one("#ascii-fx", AsciiAtmosphere).set_agent_state(
-                    AgentState.STOPPED, instant=True
-                )
+                stream = self.query_one("#agent-stream", AtmosphericRichLog)
+                stream.clear()
+                stream.set_agent_state(AgentState.STOPPED, instant=True)
                 self.query_one("#thinking-panel", ThinkingPanel).sync_from_session(None)
                 self._sync_live_preview(None)
                 self._update_banner()
@@ -1073,7 +1069,7 @@ class AgWrapApp(App[None]):
         await sess.transport.stop()
         sess.state = AgentState.STOPPED
         sess.state_detail = ""
-        self.query_one("#ascii-fx", AsciiAtmosphere).set_agent_state(AgentState.STOPPED)
+        self.query_one("#agent-stream", AtmosphericRichLog).set_agent_state(AgentState.STOPPED)
         self._update_banner()
         sess.append_note("Agent stopped.")
 

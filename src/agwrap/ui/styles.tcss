@@ -28,17 +28,6 @@ Screen {
     display: none;
 }
 
-#ascii-fx {
-    height: 5;
-    background: #09090b;
-    margin: 0 1;
-    display: none;
-}
-
-#ascii-fx.visible {
-    display: block;
-}
-
 #agent-stream {
     height: 1fr;
     background: #09090b;

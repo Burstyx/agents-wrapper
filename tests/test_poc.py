@@ -21,7 +21,7 @@ from agwrap.git_diff import (
 from agwrap.process import PTYAgentProcess
 from agwrap.session import AgentState
 from agwrap.ui.app import AgWrapApp
-from agwrap.ui.ascii_fx import render_ascii_frame
+from agwrap.ui.ascii_fx import AtmosphericRichLog, render_ascii_frame
 from agwrap.ui.widgets import (
     AgentLauncherModal,
     CommandInput,
@@ -580,24 +580,61 @@ for line in sys.stdin:
 
 
 def test_ascii_atmosphere_states_and_dissolve() -> None:
-    thinking = render_ascii_frame(AgentState.THINKING, width=72, height=5, tick=3, detail="Plan").plain
-    responding = render_ascii_frame(AgentState.RESPONDING, width=72, height=5, tick=3).plain
-    writing = render_ascii_frame(AgentState.WRITING, width=72, height=5, tick=3, detail="Edit").plain
-    permission = render_ascii_frame(AgentState.PERMISSION, width=72, height=5, tick=3, detail="Bash").plain
+    thinking = render_ascii_frame(AgentState.THINKING, width=72, height=8, tick=3).plain
+    responding = render_ascii_frame(AgentState.RESPONDING, width=72, height=8, tick=3).plain
+    writing = render_ascii_frame(AgentState.WRITING, width=72, height=8, tick=3).plain
+    permission = render_ascii_frame(AgentState.PERMISSION, width=72, height=8, tick=3).plain
 
-    assert "thinking" in thinking
-    assert "responding" in responding
-    assert "writing" in writing
-    assert "approval" in permission
+    for frame in (thinking, responding, writing, permission):
+        assert frame.strip() != ""
     assert len({thinking, responding, writing, permission}) == 4
 
     solid_count = sum(1 for ch in writing if ch not in (" ", "\n"))
-    fading = render_ascii_frame(AgentState.WRITING, width=72, height=5, tick=3, dissolve=0.75).plain
+    fading = render_ascii_frame(AgentState.WRITING, width=72, height=8, tick=3, dissolve=0.75).plain
     fading_count = sum(1 for ch in fading if ch not in (" ", "\n"))
     assert fading_count < solid_count
 
-    gone = render_ascii_frame(AgentState.WRITING, width=72, height=5, tick=3, dissolve=1.0).plain
+    gone = render_ascii_frame(AgentState.WRITING, width=72, height=8, tick=3, dissolve=1.0).plain
     assert gone == ""
+
+
+async def test_background_ascii_compositing_preserves_foreground(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AGWRAP_FAST_MOCK", "1")
+    repo = tmp_path / "bg_ws"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / "README.md").write_text("# BG\n", encoding="utf-8")
+    _git(repo, "add", "README.md")
+    _git(repo, "commit", "-m", "init")
+
+    adapter, cmd = resolve_adapter("mock", None)
+    app = AgWrapApp(adapter=adapter, cmd=cmd, cwd=repo)
+
+    async with app.run_test(size=(120, 30)) as pilot:
+        await pilot.pause()
+        stream = app.query_one("#agent-stream", AtmosphericRichLog)
+        stream.clear()
+        stream.write("Hello clean foreground text")
+        stream.set_agent_state(AgentState.THINKING)
+        await pilot.pause()
+
+        assert stream.is_animating is True
+        row0 = stream.render_line(0).text
+        assert "Hello clean foreground text" in row0
+        assert row0.startswith("Hello clean foreground text  ")
+
+        # Open background canvas below the foreground line renders ambient glyphs
+        bg_rows = [stream.render_line(y).text for y in range(2, 12)]
+        assert any(r.strip() != "" for r in bg_rows)
+
+        stream.set_agent_state(AgentState.IDLE, instant=True)
+        await pilot.pause()
+        assert stream.is_animating is False
+        assert all(stream.render_line(y).text.strip() == "" for y in range(2, 12))
+
+    assert app.process.is_running is False
 
 
 async def test_zero_config_launcher_and_sessions_modal(
