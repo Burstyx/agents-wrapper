@@ -1,4 +1,4 @@
-"""Generative state-reactive ASCII atmosphere widget with smooth dissolution."""
+"""Generative monochrome ASCII atmosphere widget with smooth dissolution on #09090b."""
 
 from __future__ import annotations
 
@@ -45,13 +45,13 @@ def _dither_noise(x: int, y: int, tick: int) -> float:
 def _badge_for_state(state: AgentState, detail: str) -> tuple[str, str]:
     suffix = f" · {detail}" if detail else ""
     if state == AgentState.THINKING:
-        return f" ◈ RÉFLEXION{suffix} ", "bold #c4b5fd on #262c3a"
+        return f" ◈ thinking{suffix} ", "bold #f4f4f5 on #18181b"
     if state == AgentState.RESPONDING:
-        return f" ≈ RÉPONSE EN COURS{suffix} ", "bold #5eead4 on #262c3a"
+        return f" ≈ responding{suffix} ", "bold #f4f4f5 on #18181b"
     if state == AgentState.WRITING:
-        return f" ⚙ ÉCRITURE{suffix} ", "bold #6ee7b7 on #262c3a"
+        return f" ⚙ writing{suffix} ", "bold #4ade80 on #18181b"
     if state == AgentState.PERMISSION:
-        return f" ⏳ APPROBATION REQUISE{suffix} ", "bold #fcd34d on #2b2938"
+        return f" ⏳ approval{suffix} ", "bold #fbbf24 on #18181b"
     return "", ""
 
 
@@ -63,7 +63,7 @@ def render_ascii_frame(
     dissolve: float = 0.0,
     detail: str = "",
 ) -> Text:
-    """Render one generative ASCII frame tailored to the agent's current activity."""
+    """Render one monochrome generative ASCII frame tailored to the agent's current activity."""
     w = max(24, width)
     h = max(3, height)
     if dissolve >= 1.0 or state not in ACTIVE_STATES:
@@ -79,7 +79,6 @@ def render_ascii_frame(
     for y in range(h):
         ny = (y - mid_y) / max(1.0, h / 2.0)
         for x in range(w):
-            # Overlay centered badge while not mostly dissolved
             if y == mid_y and badge_start <= x < badge_end and dissolve < 0.45:
                 ch = badge_text[x - badge_start]
                 out.append(ch, style=badge_style)
@@ -89,80 +88,75 @@ def render_ascii_frame(
             dist = math.hypot(nx, ny * 1.4)
 
             if state == AgentState.THINKING:
-                # Neural constellation: 2D interference ripples + floating nodes
                 wave = (
                     math.sin(x * 0.24 - tick * 0.35 + math.cos(y * 1.3))
                     + math.cos(y * 1.4 + tick * 0.22 - x * 0.08)
                 ) * 0.5
                 if wave > 0.72:
-                    ch, style = "◈", "bold #c4b5fd"
+                    ch, style = "◈", "bold #fafafa"
                 elif wave > 0.48:
-                    ch, style = "◎", "#a78bfa"
+                    ch, style = "◎", "#d4d4d8"
                 elif wave > 0.22:
-                    ch, style = "○", "#7dd3fc"
+                    ch, style = "○", "#a1a1aa"
                 elif wave > -0.05:
-                    ch, style = "∘", "#5eead4"
+                    ch, style = "∘", "#52525b"
                 elif wave > -0.35:
-                    ch, style = "·", "#4c566a"
+                    ch, style = "·", "#3f3f46"
                 else:
                     ch, style = " ", ""
             elif state == AgentState.RESPONDING:
-                # Aurora wave: fluid multi-harmonic ribbons flowing left->right
                 ridge1 = math.sin(x * 0.16 - tick * 0.42) * (h * 0.36) + mid_y
                 ridge2 = math.cos(x * 0.11 - tick * 0.27 + 1.4) * (h * 0.30) + mid_y
                 d1 = abs(y - ridge1)
                 d2 = abs(y - ridge2)
                 if d1 < 0.42:
-                    ch, style = "═", "bold #5eead4"
+                    ch, style = "═", "bold #fafafa"
                 elif d1 < 0.85:
-                    ch, style = "≈", "#7dd3fc"
+                    ch, style = "≈", "#e4e4e7"
                 elif d2 < 0.55:
-                    ch, style = "∼", "#a5f3fc"
+                    ch, style = "∼", "#a1a1aa"
                 elif d2 < 1.1:
-                    ch, style = "~", "#64748b"
+                    ch, style = "~", "#52525b"
                 elif ((x + tick) % 7 == 0) and abs(y - mid_y) <= 1:
-                    ch, style = "·", "#475569"
+                    ch, style = "·", "#3f3f46"
                 else:
                     ch, style = " ", ""
             elif state == AgentState.WRITING:
-                # Quantum code scanner: sweeping bright beam + technical matrix glyphs
                 beam_x = (tick * 3) % w
                 dx = min(abs(x - beam_x), w - abs(x - beam_x))
                 glyphs = "░▒▓▎▌▪⟨⟩"
                 cell_seed = (x * 13 + y * 29 + (tick // 2) * 7) % len(glyphs)
                 if dx <= 1:
-                    ch, style = "▓", "bold #6ee7b7"
+                    ch, style = "▓", "bold #4ade80"
                 elif dx <= 4:
-                    ch, style = "▒", "#5eead4"
+                    ch, style = "▒", "#fafafa"
                 elif dx <= 9:
-                    ch, style = glyphs[cell_seed], "#6ee7b7" if dx <= 6 else "#94a3b8"
+                    ch, style = glyphs[cell_seed], "#a1a1aa" if dx <= 6 else "#52525b"
                 elif (x + y * 3 + tick) % 9 == 0:
-                    ch, style = "·", "#475569"
+                    ch, style = "·", "#3f3f46"
                 else:
                     ch, style = " ", ""
             else:
-                # PERMISSION: concentric soft amber radar pulse
                 pulse = math.sin(dist * 7.5 - tick * 0.55)
                 if pulse > 0.72:
-                    ch, style = "◆", "bold #fcd34d"
+                    ch, style = "◆", "bold #fbbf24"
                 elif pulse > 0.35:
-                    ch, style = "◇", "#fbbf24"
+                    ch, style = "◇", "#b45309"
                 elif pulse > 0.0:
-                    ch, style = "┆", "#d97706"
+                    ch, style = "┆", "#71717a"
                 elif pulse > -0.35:
-                    ch, style = "·", "#64748b"
+                    ch, style = "·", "#3f3f46"
                 else:
                     ch, style = " ", ""
 
             if dissolve > 0.0 and ch != " ":
-                # Edge-first radial + stochastic dissolution
                 edge_bias = (1.0 - min(1.0, dist / 1.35)) * 0.35
                 threshold = dissolve * 1.18 - edge_bias + _dither_noise(x, y, tick) * 0.25
                 if threshold > 0.85:
                     ch, style = " ", ""
                 elif threshold > 0.50:
                     ch = _DISSOLVE_DOWNGRADE.get(ch, "·")
-                    style = "#4c566a"
+                    style = "#3f3f46"
                 elif threshold > 0.30:
                     ch = _DISSOLVE_DOWNGRADE.get(ch, ch)
 
@@ -175,7 +169,7 @@ def render_ascii_frame(
 
 
 class AsciiAtmosphere(Static):
-    """Reactive generative ASCII canvas that animates while working and dissolves on completion."""
+    """Reactive monochrome ASCII canvas that animates while working and dissolves on completion."""
 
     def __init__(self, **kwargs) -> None:
         super().__init__("", markup=False, **kwargs)
@@ -225,7 +219,6 @@ class AsciiAtmosphere(Static):
             self._render_current()
             return
 
-        # Idle / Stopped / Exited
         if instant or not self.has_class("visible"):
             self._dissolving = False
             self._dissolve_progress = 0.0

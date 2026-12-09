@@ -1,65 +1,26 @@
 Screen {
-    background: #1f2430;
-    color: #edf2f7;
+    background: #09090b;
+    color: #f4f4f5;
     layout: vertical;
 }
 
 #status-banner {
     height: 1;
-    background: #262c3a;
-    color: #edf2f7;
+    background: #09090b;
+    color: #a1a1aa;
     padding: 0 2;
-    border-bottom: solid #323a4b;
 }
 
 #workspace {
     height: 1fr;
-    background: #1f2430;
-}
-
-#sessions-sidebar {
-    width: 26;
-    height: 1fr;
-    background: #232936;
-    border-right: solid #323a4b;
-    padding: 0;
-}
-
-#sessions-sidebar.hidden {
-    display: none;
-}
-
-#sidebar-header {
-    height: 2;
+    background: #09090b;
     padding: 0 1;
-    background: #262c3a;
-    color: #94a3b8;
-    border-bottom: solid #323a4b;
-    content-align: left middle;
-    text-style: bold;
-}
-
-#session-list {
-    height: 1fr;
-    background: #232936;
-    padding: 0;
-}
-
-SessionListItem {
-    height: 3;
-    padding: 0 1;
-    border-bottom: solid #2b3242;
-}
-
-#btn-new-session {
-    width: 100%;
-    margin: 1 1;
 }
 
 #stream-pane {
     width: 1fr;
     height: 1fr;
-    background: #1f2430;
+    background: #09090b;
     padding: 0 1;
 }
 
@@ -69,7 +30,7 @@ SessionListItem {
 
 #ascii-fx {
     height: 5;
-    background: #1f2430;
+    background: #09090b;
     margin: 0 1;
     display: none;
 }
@@ -80,18 +41,18 @@ SessionListItem {
 
 #agent-stream {
     height: 1fr;
-    background: #1f2430;
+    background: #09090b;
     scrollbar-gutter: stable;
     padding: 0 1;
 }
 
 #thinking-panel {
     height: auto;
-    max-height: 9;
+    max-height: 8;
     overflow-y: auto;
-    background: #262c3a;
-    color: #c4b5fd;
-    border-left: heavy #c4b5fd;
+    background: #111113;
+    color: #a1a1aa;
+    border: round #27272a;
     padding: 0 1;
     margin: 0 1;
     display: none;
@@ -104,9 +65,9 @@ SessionListItem {
 #live-stream-preview {
     height: auto;
     max-height: 3;
-    background: #252d3c;
-    color: #edf2f7;
-    border-left: heavy #5eead4;
+    background: #111113;
+    color: #e4e4e7;
+    border-left: outer #71717a;
     padding: 0 1;
     margin: 0 1;
     display: none;
@@ -117,11 +78,16 @@ SessionListItem {
 }
 
 #diff-pane {
-    width: 40%;
+    width: 44%;
     height: 1fr;
-    background: #232936;
-    border-left: solid #323a4b;
+    background: #0d0d0f;
+    border: round #27272a;
+    margin: 0 0 0 1;
     layout: vertical;
+}
+
+#diff-pane:focus-within {
+    border: round #71717a;
 }
 
 #diff-pane.hidden {
@@ -130,23 +96,23 @@ SessionListItem {
 
 #diff-pane.fullscreen {
     width: 1fr;
-    border-left: none;
+    margin: 0 1;
     layout: horizontal;
 }
 
 #file-list {
-    height: 28%;
+    height: 26%;
     min-height: 4;
-    background: #262c3a;
-    border-bottom: solid #323a4b;
+    background: #111113;
+    border-bottom: solid #27272a;
     padding: 0;
 }
 
 #diff-pane.fullscreen #file-list {
-    width: 32;
+    width: 30;
     height: 1fr;
     border-bottom: none;
-    border-right: solid #323a4b;
+    border-right: solid #27272a;
 }
 
 #diff-content-col {
@@ -161,35 +127,31 @@ FileChangeItem {
 }
 
 ListView > ListItem.--highlight {
-    background: #30384b;
+    background: #1e1e22;
+    color: #fafafa;
 }
 
 #diff-meta {
     height: 1;
-    color: #5eead4;
-    background: #262c3a;
+    color: #e4e4e7;
+    background: #111113;
     padding: 0 1;
     text-style: bold;
 }
 
 #diff-view {
     height: 1fr;
-    background: #1d222d;
+    background: #09090b;
     scrollbar-gutter: stable;
     padding: 0 1;
 }
 
-#diff-actions {
-    height: 2;
-    background: #262c3a;
-    border-top: solid #323a4b;
+#diff-hints {
+    height: 1;
+    background: #111113;
+    color: #71717a;
+    border-top: solid #27272a;
     padding: 0 1;
-    align: left middle;
-}
-
-#diff-actions Button {
-    margin: 0 1 0 0;
-    min-width: 10;
 }
 
 #command-dock {
@@ -200,8 +162,8 @@ ListView > ListItem.--highlight {
 
 #suggestions {
     height: 1;
-    background: #2a3142;
-    color: #cbd5e1;
+    background: #111113;
+    color: #a1a1aa;
     padding: 0 2;
     display: none;
 }
@@ -212,62 +174,53 @@ ListView > ListItem.--highlight {
 
 #prompt-row {
     height: 3;
-    background: #262c3a;
-    border: round #3a4459;
+    background: #111113;
+    border: round #27272a;
     padding: 0 1;
     align: left middle;
 }
 
 #prompt-row:focus-within {
-    border: round #5eead4;
+    border: round #a1a1aa;
 }
 
 #prompt-prefix {
     width: 2;
     height: 1;
-    color: #5eead4;
+    color: #f4f4f5;
     text-style: bold;
 }
 
 #command-input {
     width: 1fr;
     background: transparent;
-    color: #edf2f7;
+    color: #f4f4f5;
     border: none;
     padding: 0;
 }
 
-ConfirmRevertModal, PermissionModal, AgentLauncherModal {
+ConfirmRevertModal, PermissionModal, AgentLauncherModal, SessionsModal {
     align: center middle;
-    background: rgba(20, 24, 34, 0.72);
+    background: rgba(0, 0, 0, 0.78);
 }
 
 #revert-dialog {
     width: 58;
     height: auto;
     padding: 1 2;
-    background: #262c3a;
-    border: round #fda4af;
+    background: #111113;
+    border: round #f87171;
 }
 
 #revert-title {
     text-style: bold;
-    color: #fda4af;
+    color: #f87171;
     margin-bottom: 1;
 }
 
 #revert-body {
-    color: #edf2f7;
+    color: #e4e4e7;
     margin-bottom: 1;
-}
-
-#revert-buttons {
-    height: auto;
-    align: right middle;
-}
-
-#revert-buttons Button {
-    margin-left: 1;
 }
 
 #perm-dialog {
@@ -275,104 +228,108 @@ ConfirmRevertModal, PermissionModal, AgentLauncherModal {
     max-width: 92%;
     height: auto;
     padding: 1 2;
-    background: #262c3a;
-    border: round #fcd34d;
+    background: #111113;
+    border: round #fbbf24;
 }
 
 #perm-title {
     text-style: bold;
-    color: #fcd34d;
+    color: #fbbf24;
     margin-bottom: 1;
 }
 
 #perm-reason {
-    color: #cbd5e1;
+    color: #a1a1aa;
     margin-bottom: 1;
 }
 
 #perm-params {
-    background: #1d222d;
-    color: #edf2f7;
-    border: solid #323a4b;
+    background: #09090b;
+    color: #e4e4e7;
+    border: round #27272a;
     padding: 1;
     max-height: 14;
     overflow-y: auto;
     margin-bottom: 1;
 }
 
-#perm-buttons {
-    height: auto;
-    align: right middle;
-}
-
-#perm-buttons Button {
-    margin-left: 1;
-}
-
-#launcher-dialog {
+#launcher-dialog, #sessions-dialog {
     width: 72;
     max-width: 92%;
     height: auto;
     padding: 1 2;
-    background: #262c3a;
-    border: round #5eead4;
+    background: #111113;
+    border: round #3f3f46;
 }
 
-#launcher-title {
+#launcher-title, #sessions-title {
     text-style: bold;
-    color: #5eead4;
+    color: #f4f4f5;
     margin-bottom: 0;
 }
 
-#launcher-subtitle {
-    color: #94a3b8;
+#launcher-subtitle, #sessions-subtitle {
+    color: #71717a;
     margin-bottom: 1;
 }
 
-#launcher-list {
+#launcher-list, #sessions-modal-list {
     height: auto;
     max-height: 12;
-    background: #1f2430;
-    border: solid #323a4b;
+    background: #09090b;
+    border: round #27272a;
     margin-bottom: 1;
 }
 
-LauncherItem {
+LauncherItem, SessionModalItem {
     height: 2;
     padding: 0 1;
 }
 
-#launcher-options {
-    height: 3;
+#launcher-config-line {
+    height: 1;
+    color: #a1a1aa;
+    padding: 0 1;
     margin-bottom: 1;
-    align: left middle;
 }
 
 #launcher-model {
     width: 1fr;
-    margin-right: 1;
-    background: #1f2430;
-    border: solid #3a4459;
+    background: #09090b;
+    color: #f4f4f5;
+    border: round #3f3f46;
     padding: 0 1;
+    margin-bottom: 1;
+    display: none;
 }
 
-#launcher-mode {
-    width: 1fr;
-    background: #1f2430;
-    border: solid #3a4459;
+#launcher-model.visible {
+    display: block;
+}
+
+.modal-hints {
+    height: 1;
+    color: #71717a;
     padding: 0 1;
-}
-
-#launcher-buttons {
-    height: auto;
-    align: right middle;
-}
-
-#launcher-buttons Button {
-    margin-left: 1;
+    border-top: solid #27272a;
 }
 
 Footer {
-    background: #262c3a;
-    color: #94a3b8;
+    background: #09090b;
+    color: #71717a;
+}
+
+FooterKey {
+    background: #09090b;
+    color: #a1a1aa;
+}
+
+FooterKey .footer-key--key {
+    background: #18181b;
+    color: #e4e4e7;
+}
+
+FooterKey .footer-key--description {
+    background: #09090b;
+    color: #71717a;
 }

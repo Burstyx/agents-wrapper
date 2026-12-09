@@ -160,7 +160,7 @@ WRAPPER_COMMANDS: list[AgentCommand] = [
     AgentCommand(":new", "Open Agent Launcher to start a new parallel session (Ctrl+N)"),
     AgentCommand(":close", "Close the active session and stop its process"),
     AgentCommand(":rename", "Rename active session", takes_args=True, arg_hint="<title>"),
-    AgentCommand(":sidebar", "Toggle the parallel sessions sidebar (Ctrl+B)"),
+    AgentCommand(":sessions", "Open parallel sessions modal (Ctrl+S)"),
     AgentCommand(":thought", "Expand/collapse the agent thought trail (Ctrl+T)"),
     AgentCommand(":refresh", "Force refresh Git status and diffs"),
     AgentCommand(":stage", "Stage the currently selected file"),

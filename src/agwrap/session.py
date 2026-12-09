@@ -127,17 +127,17 @@ class AgentSession:
     def append_note(self, message: str, error: bool = False) -> None:
         text = Text()
         if error:
-            text.append("✖ ", style="bold #fda4af")
-            text.append(message, style="#fda4af")
+            text.append("✖ ", style="bold #f87171")
+            text.append(message, style="#f87171")
         else:
-            text.append("◈ ", style="bold #5eead4")
-            text.append(message, style="#94a3b8")
+            text.append("◈ ", style="#71717a")
+            text.append(message, style="#a1a1aa")
         self._append_row(text)
 
     def append_user_echo(self, line: str) -> None:
         text = Text()
-        text.append("❯ ", style="bold #c4b5fd")
-        text.append(line, style="bold #edf2f7")
+        text.append("❯ ", style="bold #fafafa")
+        text.append(line, style="bold #f4f4f5")
         self._append_row(text)
 
     async def start(self, rows: int = 36, cols: int = 100) -> None:
@@ -202,7 +202,7 @@ class AgentSession:
         self.last_thinking = None
         self.thinking_expanded = False
         self.thinking_started_at = time.monotonic()
-        self._set_state(AgentState.THINKING, "En cours...")
+        self._set_state(AgentState.THINKING, "working...")
         self._emit("thinking")
 
         try:
@@ -248,7 +248,7 @@ class AgentSession:
     def _flush_delta_buf(self) -> None:
         if self.delta_buf:
             for line in self.delta_buf.splitlines():
-                self._append_row(Text(line, style="#edf2f7"))
+                self._append_row(Text(line, style="#e4e4e7"))
             self.delta_buf = ""
             self._emit("preview")
 
@@ -290,14 +290,14 @@ class AgentSession:
             st = AgentState.THINKING if event.state == "thinking" else AgentState.RESPONDING
             if st == AgentState.THINKING and self.thinking_started_at is None:
                 self.thinking_started_at = time.monotonic()
-            self._set_state(st, event.detail or "En cours...")
+            self._set_state(st, event.detail or "working...")
             return
 
         if isinstance(event, ThinkingDeltaEvent):
             if self.thinking_started_at is None:
                 self.thinking_started_at = time.monotonic()
             self.thinking_buf += event.text
-            self._set_state(AgentState.THINKING, "Cheminement...")
+            self._set_state(AgentState.THINKING, "reasoning...")
             self._emit("thinking")
             return
 
@@ -311,20 +311,20 @@ class AgentSession:
 
         if isinstance(event, TextDeltaEvent):
             self._finalize_thinking()
-            self._set_state(AgentState.RESPONDING, "Rédaction...")
+            self._set_state(AgentState.RESPONDING, "")
             self.delta_buf += event.text
             while "\n" in self.delta_buf:
                 line, self.delta_buf = self.delta_buf.split("\n", 1)
-                self._append_row(Text(line, style="#edf2f7"))
+                self._append_row(Text(line, style="#e4e4e7"))
             self._emit("preview")
             return
 
         if isinstance(event, AssistantMessageEvent):
             self._finalize_thinking()
             self._flush_delta_buf()
-            self._set_state(AgentState.RESPONDING, "Rédaction...")
+            self._set_state(AgentState.RESPONDING, "")
             for line in event.text.splitlines():
-                self._append_row(Text(line, style="#edf2f7"))
+                self._append_row(Text(line, style="#e4e4e7"))
             return
 
         if isinstance(event, ToolCallEvent):
@@ -332,10 +332,10 @@ class AgentSession:
             self._flush_delta_buf()
             self._set_state(AgentState.WRITING, event.name)
             row = Text()
-            row.append("  ⚙ ", style="bold #5eead4")
-            row.append(event.name, style="bold #5eead4")
+            row.append("  ⚙ ", style="bold #e4e4e7")
+            row.append(event.name, style="bold #e4e4e7")
             if event.summary:
-                row.append(f"  {event.summary}", style="#94a3b8")
+                row.append(f"  {event.summary}", style="#71717a")
             self._append_row(row)
             if event.is_edit:
                 self._emit("git_hint")
@@ -344,15 +344,15 @@ class AgentSession:
         if isinstance(event, ToolResultEvent):
             row = Text()
             if event.is_error:
-                row.append("  ✖ ", style="bold #fda4af")
-                row.append(f"{event.name} failed", style="#fda4af")
+                row.append("  ✖ ", style="bold #f87171")
+                row.append(f"{event.name} failed", style="#f87171")
                 if event.output_preview:
-                    row.append(f": {event.output_preview}", style="#fda4af")
+                    row.append(f": {event.output_preview}", style="#f87171")
             else:
-                row.append("  ↳ ", style="#6ee7b7")
-                row.append(event.name, style="#6ee7b7")
+                row.append("  ↳ ", style="#4ade80")
+                row.append(event.name, style="#4ade80")
                 if event.output_preview:
-                    row.append(f" · {event.output_preview}", style="#6c7a96")
+                    row.append(f" · {event.output_preview}", style="#52525b")
             self._append_row(row)
             self._emit("git_hint")
             return
@@ -362,7 +362,7 @@ class AgentSession:
             self._flush_delta_buf()
             if event.fallback_text:
                 for line in event.fallback_text.splitlines():
-                    self._append_row(Text(line, style="#edf2f7"))
+                    self._append_row(Text(line, style="#e4e4e7"))
 
             parts: list[str] = []
             if event.duration_s is not None:
@@ -380,14 +380,14 @@ class AgentSession:
             is_err = event.status not in ("success", "SUCCESS")
             row = Text()
             if is_err:
-                row.append("  ✖ ", style="bold #fda4af")
-                row.append(event.status, style="bold #fda4af")
+                row.append("  ✖ ", style="bold #f87171")
+                row.append(event.status, style="bold #f87171")
                 if event.error:
-                    row.append(f": {event.error}", style="#fda4af")
+                    row.append(f": {event.error}", style="#f87171")
             else:
-                row.append("  ✓ Done", style="bold #6ee7b7")
+                row.append("  ✓ Done", style="#4ade80")
                 if parts:
-                    row.append(" · " + " · ".join(parts), style="#6c7a96")
+                    row.append(" · " + " · ".join(parts), style="#71717a")
             self._append_row(row)
             self.thinking_started_at = None
             self._set_state(AgentState.IDLE, "")
@@ -399,10 +399,10 @@ class AgentSession:
             self._flush_delta_buf()
             self.pending_permission = event
             row = Text()
-            row.append("  ⏳ Permission requested: ", style="bold #fcd34d")
-            row.append(event.tool_name, style="bold #edf2f7")
+            row.append("  ⏳ Permission requested: ", style="bold #fbbf24")
+            row.append(event.tool_name, style="bold #f4f4f5")
             if event.summary:
-                row.append(f" ({event.summary})", style="#94a3b8")
+                row.append(f" ({event.summary})", style="#71717a")
             self._append_row(row)
             self._set_state(AgentState.PERMISSION, event.tool_name)
             self._emit("permission")

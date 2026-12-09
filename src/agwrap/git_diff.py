@@ -389,12 +389,12 @@ def render_diff_with_hunks(diff_text: str) -> tuple[Text, list[int]]:
         suffix = "\n" if idx < len(lines) - 1 else ""
         if line.startswith("=== ["):
             in_hunk = False
-            rendered.append(line + suffix, style="bold #c4b5fd on #2b2942")
+            rendered.append(line + suffix, style="bold #e4e4e7 on #18181b")
             continue
 
         if line.startswith(("diff --git ", "index ", "new file", "deleted file", "--- ", "+++ ")):
             in_hunk = False
-            rendered.append(line + suffix, style="#6c7a96")
+            rendered.append(line + suffix, style="#52525b")
             continue
 
         match = _HUNK_HEADER_RE.match(line)
@@ -403,32 +403,32 @@ def render_diff_with_hunks(diff_text: str) -> tuple[Text, list[int]]:
             old_ln = int(match.group(1))
             new_ln = int(match.group(3))
             hunk_lines.append(idx)
-            rendered.append(line + suffix, style="bold #5eead4 on #253342")
+            rendered.append(line + suffix, style="bold #d4d4d8 on #18181b")
             continue
 
         if not in_hunk:
-            rendered.append(line + suffix, style="#94a3b8")
+            rendered.append(line + suffix, style="#a1a1aa")
             continue
 
         if line.startswith("+"):
             gutter = f"     {new_ln:>4} │ "
             new_ln += 1
-            rendered.append(gutter, style="#6c7a96 on #1c352d")
-            rendered.append(line + suffix, style="#6ee7b7 on #1c352d")
+            rendered.append(gutter, style="#52525b on #0c1f14")
+            rendered.append(line + suffix, style="#86efac on #0c1f14")
         elif line.startswith("-"):
             gutter = f"{old_ln:>4}      │ "
             old_ln += 1
-            rendered.append(gutter, style="#6c7a96 on #3a222b")
-            rendered.append(line + suffix, style="#fda4af on #3a222b")
+            rendered.append(gutter, style="#52525b on #261113")
+            rendered.append(line + suffix, style="#fca5a5 on #261113")
         elif line.startswith("\\"):
-            rendered.append("          │ ", style="#6c7a96")
-            rendered.append(line + suffix, style="#6c7a96")
+            rendered.append("          │ ", style="#52525b")
+            rendered.append(line + suffix, style="#52525b")
         else:
             gutter = f"{old_ln:>4} {new_ln:>4} │ "
             old_ln += 1
             new_ln += 1
-            rendered.append(gutter, style="#6c7a96")
-            rendered.append(line + suffix, style="#d8e1ee")
+            rendered.append(gutter, style="#52525b")
+            rendered.append(line + suffix, style="#d4d4d8")
 
     return rendered, hunk_lines
 

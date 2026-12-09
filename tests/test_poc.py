@@ -28,7 +28,8 @@ from agwrap.ui.widgets import (
     DiffExplorerPane,
     FileChangeItem,
     PermissionModal,
-    SessionListItem,
+    SessionModalItem,
+    SessionsModal,
     StatusBanner,
     ThinkingPanel,
 )
@@ -200,6 +201,8 @@ async def test_tui_poc_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         cmd_input = app.query_one("#command-input", CommandInput)
 
         assert app.process.is_running is True
+        # Clean repo starts with right Diff drawer collapsed
+        assert diff_pane.has_class("hidden")
 
         # Trigger mock agent edit via CommandInput
         cmd_input.focus()
@@ -215,6 +218,9 @@ async def test_tui_poc_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
             timeout=5.0,
         )
         await pilot.pause()
+        # Right Diff drawer auto-opens when diffs appear
+        assert not diff_pane.has_class("hidden")
+        assert not diff_pane.has_class("fullscreen")
         assert len(diff_view.lines) > 0
 
         # Stage via :stage wrapper command
@@ -225,11 +231,7 @@ async def test_tui_poc_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
             timeout=4.0,
         )
 
-        # Cycle layout with Ctrl+D: split -> fullscreen-diff -> agent-only -> split
-        await pilot.press("ctrl+d")
-        await pilot.pause()
-        assert diff_pane.has_class("fullscreen")
-
+        # Collapse and reopen right Diff drawer with Ctrl+D
         await pilot.press("ctrl+d")
         await pilot.pause()
         assert diff_pane.has_class("hidden")
@@ -583,10 +585,10 @@ def test_ascii_atmosphere_states_and_dissolve() -> None:
     writing = render_ascii_frame(AgentState.WRITING, width=72, height=5, tick=3, detail="Edit").plain
     permission = render_ascii_frame(AgentState.PERMISSION, width=72, height=5, tick=3, detail="Bash").plain
 
-    assert "RÉFLEXION" in thinking
-    assert "RÉPONSE EN COURS" in responding
-    assert "ÉCRITURE" in writing
-    assert "APPROBATION REQUISE" in permission
+    assert "thinking" in thinking
+    assert "responding" in responding
+    assert "writing" in writing
+    assert "approval" in permission
     assert len({thinking, responding, writing, permission}) == 4
 
     solid_count = sum(1 for ch in writing if ch not in (" ", "\n"))
@@ -598,7 +600,7 @@ def test_ascii_atmosphere_states_and_dissolve() -> None:
     assert gone == ""
 
 
-async def test_zero_config_launcher_and_multi_session_parallel(
+async def test_zero_config_launcher_and_sessions_modal(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("AGWRAP_FAST_MOCK", "1")
@@ -615,8 +617,8 @@ async def test_zero_config_launcher_and_multi_session_parallel(
         await pilot.pause()
         # Zero-config startup opens AgentLauncherModal automatically
         await _wait_until(lambda: isinstance(app.screen, AgentLauncherModal), timeout=4.0)
+        assert len(app.screen.query("Button")) == 0
 
-        # Confirm default selection (Mock Agent when claude/agy aren't in PATH)
         launcher_list = app.screen.query_one("#launcher-list", ListView)
         mock_idx = next(
             i for i, item in enumerate(launcher_list.children)
@@ -630,7 +632,6 @@ async def test_zero_config_launcher_and_multi_session_parallel(
 
         cmd_input = app.query_one("#command-input", CommandInput)
         stream = app.query_one("#agent-stream", RichLog)
-        session_list = app.query_one("#session-list", ListView)
 
         # Send prompt in Session 1
         cmd_input.focus()
@@ -647,8 +648,6 @@ async def test_zero_config_launcher_and_multi_session_parallel(
         await _wait_until(lambda: s2.transport.is_running, timeout=4.0)
         assert len(app.sessions) == 2
         assert app.active_session is s2
-        assert len(list(session_list.children)) == 2
-        assert all(isinstance(c, SessionListItem) for c in session_list.children)
 
         # Send distinct prompt in Session 2
         cmd_input.value = "Second session prompt"
@@ -656,9 +655,16 @@ async def test_zero_config_launcher_and_multi_session_parallel(
         await _wait_until(lambda: "Second session prompt" in _stream_text(stream), timeout=4.0)
         assert "First session prompt" not in _stream_text(stream)
 
-        # Switch back to Session 1 with Alt+1 and verify isolated transcript
-        await pilot.press("alt+1")
-        await _wait_until(lambda: app.active_session is s1, timeout=4.0)
+        # Open SessionsModal via Ctrl+S and jump to Session 1 with key "1"
+        await pilot.press("ctrl+s")
+        await _wait_until(lambda: isinstance(app.screen, SessionsModal), timeout=4.0)
+        modal_list = app.screen.query_one("#sessions-modal-list", ListView)
+        assert len(list(modal_list.children)) == 2
+        assert all(isinstance(c, SessionModalItem) for c in modal_list.children)
+        assert len(app.screen.query("Button")) == 0
+
+        await pilot.press("1")
+        await _wait_until(lambda: app.active_session is s1 and not isinstance(app.screen, SessionsModal), timeout=4.0)
         await pilot.pause()
         assert "First session prompt" in _stream_text(stream)
         assert "Second session prompt" not in _stream_text(stream)
@@ -670,7 +676,7 @@ async def test_zero_config_launcher_and_multi_session_parallel(
     assert all(not s.transport.is_running for s in app.sessions)
 
 
-async def test_thinking_panel_and_fullscreen_diff(
+async def test_thinking_panel_and_diff_drawer_fullscreen(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("AGWRAP_FAST_MOCK", "1")
@@ -686,11 +692,22 @@ async def test_thinking_panel_and_fullscreen_diff(
 
     async with app.run_test(size=(130, 38)) as pilot:
         await pilot.pause()
+        assert app.theme == "obsidian"
+        assert len(app.query("Button")) == 0
+
+        tcss = Path(__file__).resolve().parents[1] / "src" / "agwrap" / "ui" / "styles.tcss"
+        css_text = tcss.read_text(encoding="utf-8")
+        assert "#1f2430" not in css_text
+        assert "#262c3a" not in css_text
+
         cmd_input = app.query_one("#command-input", CommandInput)
         thinking_panel = app.query_one("#thinking-panel", ThinkingPanel)
         diff_pane = app.query_one("#diff-pane", DiffExplorerPane)
         stream_pane = app.query_one("#stream-pane")
         diff_view = app.query_one("#diff-view", RichLog)
+
+        # Clean workspace starts with diff drawer hidden
+        assert diff_pane.has_class("hidden")
 
         cmd_input.focus()
         cmd_input.value = "/demo-edit"
@@ -705,33 +722,40 @@ async def test_thinking_panel_and_fullscreen_diff(
         )
         await pilot.pause()
 
-        # ThinkingPanel should be visible and auto-collapsed
+        # ThinkingPanel visible and auto-collapsed
         assert thinking_panel.has_class("visible")
         assert app.active_session.thinking_expanded is False
-        assert "▸ Pensée" in str(thinking_panel.render())
+        assert "▸ Thought" in str(thinking_panel.render())
 
         # Toggle expand with Ctrl+T
         await pilot.press("ctrl+t")
         await pilot.pause()
         assert app.active_session.thinking_expanded is True
-        assert "▾ Pensée" in str(thinking_panel.render())
+        assert "▾ Thought" in str(thinking_panel.render())
 
-        # Enter Fullscreen Diff with Ctrl+D
-        await pilot.press("ctrl+d")
+        # Diff drawer auto-opened on right (not fullscreen yet)
+        assert not diff_pane.has_class("hidden")
+        assert not diff_pane.has_class("fullscreen")
+
+        # Focus diff pane via F2 and press 'f' for fullscreen diff
+        await pilot.press("f2")
+        await pilot.pause()
+        await pilot.press("f")
         await pilot.pause()
         assert diff_pane.has_class("fullscreen")
         assert stream_pane.has_class("hidden")
         assert len(diff_view.lines) > 0
-        # Dual line-number gutter present in rendered diff
         diff_text = _stream_text(diff_view)
         assert "│" in diff_text
 
-        # Escape from fullscreen diff returns to split mode
+        # Escape from fullscreen returns to right drawer
         await pilot.press("escape")
         await pilot.pause()
         assert not diff_pane.has_class("fullscreen")
+        assert not diff_pane.has_class("hidden")
         assert not stream_pane.has_class("hidden")
 
     assert app.process.is_running is False
+
 
 

@@ -1,4 +1,4 @@
-"""Main multi-session Textual application for agwrap."""
+"""Main multi-session Textual application for agwrap (obsidian, keyboard-first CLI)."""
 
 from __future__ import annotations
 
@@ -10,8 +10,9 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.command import DiscoveryHit, Hit, Hits, Provider
 from textual.containers import Horizontal, Vertical
+from textual.theme import Theme
 from textual.timer import Timer
-from textual.widgets import Button, Footer, ListView, RichLog, Static
+from textual.widgets import Footer, ListView, RichLog, Static
 
 from agwrap.adapters import ADAPTERS, WRAPPER_COMMANDS, AgentAdapter, AgentCommand
 from agwrap.git_diff import (
@@ -33,9 +34,37 @@ from agwrap.ui.widgets import (
     DiffExplorerPane,
     FileChangeItem,
     PermissionModal,
-    SessionListItem,
+    SessionsModal,
     StatusBanner,
     ThinkingPanel,
+)
+
+OBSIDIAN_THEME = Theme(
+    name="obsidian",
+    primary="#e4e4e7",
+    secondary="#a1a1aa",
+    accent="#f4f4f5",
+    foreground="#f4f4f5",
+    background="#09090b",
+    surface="#111113",
+    panel="#18181b",
+    boost="#27272a",
+    warning="#fbbf24",
+    error="#f87171",
+    success="#4ade80",
+    dark=True,
+    variables={
+        "footer-background": "#09090b",
+        "footer-foreground": "#71717a",
+        "footer-key-background": "#18181b",
+        "footer-key-foreground": "#e4e4e7",
+        "footer-description-background": "#09090b",
+        "footer-description-foreground": "#71717a",
+        "footer-item-background": "#09090b",
+        "block-cursor-background": "#27272a",
+        "block-cursor-foreground": "#fafafa",
+        "input-selection-background": "#27272a",
+    },
 )
 
 
@@ -59,10 +88,11 @@ class AgWrapCommandProvider(Provider):
         app = self.app
         assert isinstance(app, AgWrapApp)
         entries: list[tuple[str, str, object]] = [
+            ("Session: Open Sessions Modal", "View & switch parallel sessions (Ctrl+S)", app.action_open_sessions),
             ("Session: New Parallel Session", "Open Agent Launcher to spawn a parallel agent (Ctrl+N)", app.action_new_session),
             ("Session: Close Active Session", "Stop and close the active session", app.action_close_session),
-            ("Session: Toggle Sessions Sidebar", "Show or hide the parallel sessions sidebar (Ctrl+B)", app.action_toggle_sidebar),
-            ("View: Cycle Diff Layout", "Cycle Split / Fullscreen Diff / Agent Focus (Ctrl+D)", app.action_toggle_diff),
+            ("View: Toggle Diff Drawer", "Expand or collapse right Diff drawer (Ctrl+D)", app.action_toggle_diff),
+            ("View: Toggle Fullscreen Diff", "Expand Diff view to fullscreen", lambda: app._apply_diff_state(open=True, fullscreen=not app._diff_fullscreen)),
             ("View: Toggle Thought Trail", "Expand or collapse the agent thinking block (Ctrl+T)", app.action_toggle_thinking),
             ("Git: Refresh Diffs", "Force rescan Git status & diffs (Ctrl+R)", app.action_refresh_diffs),
             ("Git: Stage / Unstage File", "Toggle stage state for selected file", app.action_stage_toggle),
@@ -78,7 +108,7 @@ class AgWrapCommandProvider(Provider):
                 (
                     f"Switch Session {idx}: {sess.title} ({sess.adapter.name})",
                     f"State: {sess.state.value}",
-                    lambda sid=sess.id: app.run_worker(app.switch_session(sid), exclusive=False),
+                    lambda sid=sess.id: app.run_worker(app._switch_and_focus(sid), exclusive=False),
                 )
             )
         for cmd in app.available_agent_commands():
@@ -109,20 +139,20 @@ class AgWrapCommandProvider(Provider):
 
 
 class AgWrapApp(App[None]):
-    """Multi-session Nordic Slate terminal wrapper with animated ASCII states & fullscreen diff."""
+    """Matte-black, keyboard-first multi-session terminal wrapper."""
 
     TITLE = "agwrap"
     CSS_PATH = "styles.tcss"
     COMMANDS = App.COMMANDS | {AgWrapCommandProvider}
 
     BINDINGS = [
-        Binding("ctrl+n", "new_session", "New Agent", priority=True),
-        Binding("ctrl+b", "toggle_sidebar", "Sessions", priority=True),
-        Binding("ctrl+d", "toggle_diff", "Diff Layout", priority=True),
+        Binding("ctrl+s", "open_sessions", "Sessions", priority=True),
+        Binding("ctrl+n", "new_session", "New", priority=True),
+        Binding("ctrl+d", "toggle_diff", "Diff", priority=True),
         Binding("ctrl+t", "toggle_thinking", "Thought", priority=True),
-        Binding("ctrl+r", "refresh_diffs", "Refresh", priority=True),
-        Binding("ctrl+x", "interrupt_agent", "Interrupt", priority=True),
-        Binding("ctrl+l", "clear_stream", "Clear", priority=True),
+        Binding("ctrl+x", "interrupt_agent", "Stop", priority=True),
+        Binding("ctrl+r", "refresh_diffs", "Refresh", show=False, priority=True),
+        Binding("ctrl+l", "clear_stream", "Clear", show=False, priority=True),
         Binding("f2", "cycle_focus", "Focus", priority=True),
         Binding("ctrl+q", "quit", "Quit", priority=True),
         Binding("alt+1", "switch_slot(0)", "S1", show=False, priority=True),
@@ -147,6 +177,9 @@ class AgWrapApp(App[None]):
         open_launcher: bool = False,
     ) -> None:
         super().__init__()
+        self.register_theme(OBSIDIAN_THEME)
+        self.theme = "obsidian"
+
         self._initial_adapter = adapter
         self._initial_cmd = list(cmd) if cmd else (list(adapter.default_cmd) if adapter else None)
         self.cwd = (cwd or Path.cwd()).resolve()
@@ -170,10 +203,12 @@ class AgWrapApp(App[None]):
         self._selected_path: str | None = None
         self._current_hunk_lines: list[int] = []
         self._current_hunk_idx: int = -1
-        self._layout_mode: str = "split"
-        self._sidebar_visible: bool = True
-        self._sidebar_tick: int = 0
-        self._sidebar_timer: Timer | None = None
+        self._diff_open: bool = False
+        self._diff_fullscreen: bool = False
+        self._diff_user_dismissed: bool = False
+        self._last_diff_fp: str = ""
+        self._banner_tick: int = 0
+        self._banner_timer: Timer | None = None
         self._poll_timer: Timer | None = None
         self._refresh_in_flight: bool = False
         self._unmounting: bool = False
@@ -213,10 +248,6 @@ class AgWrapApp(App[None]):
     def compose(self) -> ComposeResult:
         yield StatusBanner(id="status-banner")
         with Horizontal(id="workspace"):
-            with Vertical(id="sessions-sidebar"):
-                yield Static("◈ SESSIONS", id="sidebar-header", markup=False)
-                yield ListView(id="session-list")
-                yield Button("+ Nouvelle session", id="btn-new-session", variant="primary", compact=True)
             with Vertical(id="stream-pane"):
                 yield AsciiAtmosphere(id="ascii-fx")
                 yield RichLog(
@@ -239,24 +270,24 @@ class AgWrapApp(App[None]):
                         wrap=False,
                         auto_scroll=False,
                     )
-                    with Horizontal(id="diff-actions"):
-                        yield Button("Stage/Unstage", id="btn-stage", variant="primary", compact=True)
-                        yield Button("Revert", id="btn-revert", variant="error", compact=True)
-                        yield Button("Next Hunk", id="btn-next-hunk", compact=True)
-                        yield Button("Refresh", id="btn-refresh", compact=True)
+                    yield Static(
+                        "j/k nav · h/l pane · n/p hunk · s stage · x revert · f full · Esc back",
+                        id="diff-hints",
+                        markup=False,
+                    )
         with Vertical(id="command-dock"):
             yield Static("", id="suggestions")
             with Horizontal(id="prompt-row"):
                 yield Static("❯", id="prompt-prefix")
                 yield CommandInput(
                     id="command-input",
-                    placeholder="Message, /commande-agent, :commande-wrapper (:help), Ctrl+N nouvelle session, Ctrl+P...",
+                    placeholder="Prompt, /agent-cmd, :cmd (:help), Ctrl+S sessions, Ctrl+P palette...",
                     compact=True,
                 )
         yield Footer()
 
     async def on_mount(self) -> None:
-        self._apply_layout_mode("split")
+        self._apply_diff_state(open=False, fullscreen=False)
         await self.refresh_git_state(force=True)
         self._poll_timer = self.set_interval(1.5, self._periodic_git_poll)
 
@@ -278,14 +309,14 @@ class AgWrapApp(App[None]):
         if self._poll_timer is not None:
             self._poll_timer.stop()
             self._poll_timer = None
-        if self._sidebar_timer is not None:
-            self._sidebar_timer.stop()
-            self._sidebar_timer = None
+        if self._banner_timer is not None:
+            self._banner_timer.stop()
+            self._banner_timer = None
         if self.sessions:
             await asyncio.gather(*(s.stop() for s in self.sessions), return_exceptions=True)
 
     def on_resize(self, event) -> None:
-        cols = max(40, int(event.size.width * 0.50))
+        cols = max(40, int(event.size.width * 0.56))
         rows = max(12, event.size.height - 9)
         for sess in self.sessions:
             sess.transport.resize(rows=rows, cols=cols)
@@ -347,10 +378,9 @@ class AgWrapApp(App[None]):
             permission_mode=permission_mode,
         )
         self.sessions.append(session)
-        await self._rebuild_sidebar()
         await self.switch_session(sid)
 
-        cols = max(40, int(self.size.width * 0.50)) if self.size.width else 80
+        cols = max(40, int(self.size.width * 0.56)) if self.size.width else 80
         rows = max(12, self.size.height - 9) if self.size.height else 28
         await session.start(rows=rows, cols=cols)
         return session
@@ -378,14 +408,6 @@ class AgWrapApp(App[None]):
         self.query_one("#thinking-panel", ThinkingPanel).sync_from_session(target)
         self._sync_live_preview(target)
         self._update_banner()
-        self._refresh_sidebar_items()
-
-        session_list = self.query_one("#session-list", ListView)
-        for idx, s in enumerate(self.sessions):
-            if s.id == session_id:
-                if session_list.index != idx:
-                    session_list.index = idx
-                break
 
         inp = self.query_one("#command-input", CommandInput)
         self._update_suggestions(inp.value)
@@ -393,58 +415,27 @@ class AgWrapApp(App[None]):
         if target.pending_permission is not None and not isinstance(self.screen, PermissionModal):
             self._prompt_session_permission(target)
 
-    async def _rebuild_sidebar(self) -> None:
+    async def _switch_and_focus(self, session_id: str) -> None:
+        await self.switch_session(session_id)
+        if not self._unmounting and not isinstance(self.screen, PermissionModal):
+            self.query_one("#command-input", CommandInput).focus()
+
+    def _sync_banner_timer(self) -> None:
         if self._unmounting:
             return
-        session_list = self.query_one("#session-list", ListView)
-        await session_list.clear()
-        for idx, s in enumerate(self.sessions):
-            item = SessionListItem(s.id)
-            item.refresh_view(
-                s,
-                index=idx,
-                is_active=(s.id == self._active_session_id),
-                anim_tick=self._sidebar_tick,
-            )
-            await session_list.append(item)
+        any_bg_active = any(
+            s.id != self._active_session_id and s.state in ACTIVE_STATES
+            for s in self.sessions
+        )
+        if any_bg_active and self._banner_timer is None:
+            self._banner_timer = self.set_interval(0.2, self._on_banner_tick)
+        elif not any_bg_active and self._banner_timer is not None:
+            self._banner_timer.stop()
+            self._banner_timer = None
 
-        if self._active_session_id is not None:
-            for idx, s in enumerate(self.sessions):
-                if s.id == self._active_session_id:
-                    session_list.index = idx
-                    break
-
-    def _refresh_sidebar_items(self) -> None:
-        if self._unmounting:
-            return
-        lists = self.query("#session-list")
-        if not lists:
-            return
-        session_list = lists.first(ListView)
-        by_id = {s.id: (idx, s) for idx, s in enumerate(self.sessions)}
-        for child in session_list.children:
-            if isinstance(child, SessionListItem) and child.session_id in by_id:
-                idx, sess = by_id[child.session_id]
-                child.refresh_view(
-                    sess,
-                    index=idx,
-                    is_active=(sess.id == self._active_session_id),
-                    anim_tick=self._sidebar_tick,
-                )
-
-    def _sync_sidebar_timer(self) -> None:
-        if self._unmounting:
-            return
-        any_active = any(s.state in ACTIVE_STATES for s in self.sessions)
-        if any_active and self._sidebar_timer is None:
-            self._sidebar_timer = self.set_interval(0.15, self._on_sidebar_tick)
-        elif not any_active and self._sidebar_timer is not None:
-            self._sidebar_timer.stop()
-            self._sidebar_timer = None
-
-    def _on_sidebar_tick(self) -> None:
-        self._sidebar_tick += 1
-        self._refresh_sidebar_items()
+    def _on_banner_tick(self) -> None:
+        self._banner_tick += 1
+        self._update_banner()
 
     def _sync_live_preview(self, session: AgentSession | None) -> None:
         if self._unmounting:
@@ -464,16 +455,15 @@ class AgWrapApp(App[None]):
         if self._unmounting:
             return
 
-        self._sync_sidebar_timer()
+        self._sync_banner_timer()
 
         if kind == "git_hint":
-            self.call_later(self.refresh_git_state, True)
+            self.call_later(self.refresh_git_state, True, True)
 
         if session.id != self._active_session_id:
             if kind in ("state", "permission", "exit"):
                 if session.state in (AgentState.IDLE, AgentState.PERMISSION, AgentState.EXITED):
                     session.unread = True
-                self._refresh_sidebar_items()
                 self._update_banner()
             return
 
@@ -495,7 +485,6 @@ class AgWrapApp(App[None]):
                     detail=session.state_detail,
                 )
             self._update_banner()
-            self._refresh_sidebar_items()
         elif kind == "permission":
             fxs = self.query("#ascii-fx")
             if fxs:
@@ -504,11 +493,9 @@ class AgWrapApp(App[None]):
                     detail=session.state_detail,
                 )
             self._update_banner()
-            self._refresh_sidebar_items()
             self._prompt_session_permission(session)
         elif kind == "exit":
             self._update_banner()
-            self._refresh_sidebar_items()
 
     def _prompt_session_permission(self, session: AgentSession) -> None:
         if self._unmounting or session.pending_permission is None:
@@ -538,16 +525,19 @@ class AgWrapApp(App[None]):
             return
         sess = self.active_session
         banner = banners.first(StatusBanner)
+        layout_label = "diff full" if self._diff_fullscreen else ("diff" if self._diff_open else "")
         if sess is None:
             banner.update_status(
                 session_title="",
-                adapter_display="No Agent",
+                adapter_display="no agent",
                 agent_state=AgentState.STOPPED,
                 pid=None,
                 repo=self._repo_state,
                 transport_label="none",
-                layout_mode=self._layout_mode,
-                session_count=len(self.sessions),
+                layout_label=layout_label,
+                sessions=self.sessions,
+                active_session_id=self._active_session_id,
+                anim_tick=self._banner_tick,
             )
             return
 
@@ -560,8 +550,10 @@ class AgWrapApp(App[None]):
             transport_label=sess.transport.transport_name,
             model=sess.model,
             stats_label=sess.stats_label,
-            layout_mode=self._layout_mode,
-            session_count=len(self.sessions),
+            layout_label=layout_label,
+            sessions=self.sessions,
+            active_session_id=self._active_session_id,
+            anim_tick=self._banner_tick,
         )
 
     def _write_wrapper_note(self, message: str, error: bool = False) -> None:
@@ -575,14 +567,14 @@ class AgWrapApp(App[None]):
         if not streams:
             return
         txt = Text()
-        txt.append("✖ " if error else "◈ ", style="bold #fda4af" if error else "bold #5eead4")
-        txt.append(message, style="#fda4af" if error else "#94a3b8")
+        txt.append("✖ " if error else "◈ ", style="#f87171" if error else "#71717a")
+        txt.append(message, style="#f87171" if error else "#a1a1aa")
         streams.first(RichLog).write(txt)
 
     async def _periodic_git_poll(self) -> None:
-        await self.refresh_git_state(force=False)
+        await self.refresh_git_state(force=False, from_agent=False)
 
-    async def refresh_git_state(self, force: bool = False) -> None:
+    async def refresh_git_state(self, force: bool = False, from_agent: bool = False) -> None:
         if self._refresh_in_flight or self._unmounting:
             return
         self._refresh_in_flight = True
@@ -590,11 +582,34 @@ class AgWrapApp(App[None]):
             new_state = await get_repo_state(self.cwd)
             changed = force or (new_state.fingerprint != self._repo_state.fingerprint)
             self._repo_state = new_state
+
+            has_files = len(new_state.files) > 0
+            if has_files:
+                fp_changed = new_state.fingerprint != self._last_diff_fp
+                self._last_diff_fp = new_state.fingerprint
+                if not self._diff_open and (
+                    (from_agent and fp_changed) or not self._diff_user_dismissed
+                ):
+                    self._diff_user_dismissed = False
+                    self._apply_diff_state(open=True, fullscreen=False)
+            else:
+                self._last_diff_fp = ""
+                self._diff_user_dismissed = False
+                if self._diff_open and not self._diff_focused():
+                    self._apply_diff_state(open=False, fullscreen=False)
+
             self._update_banner()
             if changed:
                 await self._render_file_list()
         finally:
             self._refresh_in_flight = False
+
+    def _diff_focused(self) -> bool:
+        diff_pane = self.query("#diff-pane")
+        if not diff_pane:
+            return False
+        focused = self.focused
+        return focused is not None and diff_pane.first() in focused.ancestors_with_self
 
     async def _render_file_list(self) -> None:
         if self._unmounting:
@@ -632,27 +647,26 @@ class AgWrapApp(App[None]):
 
         if not self._repo_state.is_git_repo:
             meta.update("Not a Git repository")
-            diff_view.write(Text("Initialize a Git repo (`git init`) to track agent diffs live.", style="#64748b"))
+            diff_view.write(Text("Initialize a Git repo (`git init`) to track agent diffs.", style="#52525b"))
             return
 
         if change is None:
-            meta.update("✓ Working tree clean — no diffs")
+            meta.update("✓ Working tree clean")
             diff_view.write(
                 Text(
-                    "No modified or untracked files.\n"
-                    "Ask the agent to edit a file (or run /demo-edit in mock mode).",
-                    style="#64748b",
+                    "No modified or untracked files.",
+                    style="#52525b",
                 )
             )
             return
 
-        diff_text, hunks = await get_file_diff(self.cwd, change)
+        diff_text, hunk_lines_raw = await get_file_diff(self.cwd, change)
         rendered, hunk_lines = render_diff_with_hunks(diff_text)
         self._current_hunk_lines = hunk_lines
         self._current_hunk_idx = 0 if hunk_lines else -1
-        hunk_label = "hunk" if len(hunks) == 1 else "hunks"
+        hunk_label = "hunk" if len(hunk_lines_raw) == 1 else "hunks"
         meta.update(
-            f"{change.path}  ·  {len(hunks)} {hunk_label}  ·  +{change.additions} -{change.deletions}"
+            f"{change.path}  ·  {len(hunk_lines_raw)} {hunk_label}  ·  +{change.additions} -{change.deletions}"
         )
         diff_view.write(rendered)
 
@@ -679,9 +693,6 @@ class AgWrapApp(App[None]):
         if isinstance(event.item, FileChangeItem):
             self._selected_path = event.item.change.path
             await self._render_selected_diff(event.item.change)
-        elif isinstance(event.item, SessionListItem):
-            if event.item.session_id != self._active_session_id:
-                await self.switch_session(event.item.session_id)
 
     def on_input_changed(self, event: CommandInput.Changed) -> None:
         if event.input.id != "command-input":
@@ -710,16 +721,16 @@ class AgWrapApp(App[None]):
             return
 
         preview = Text()
-        preview.append("Tab ↹  ", style="bold #5eead4")
+        preview.append("Tab ↹  ", style="bold #fafafa")
         for idx, cmd in enumerate(candidates[:5]):
             if idx > 0:
-                preview.append("  │  ", style="#3f4a61")
-            preview.append(cmd.name, style="bold #6ee7b7" if cmd.name.startswith(":") else "bold #7dd3fc")
+                preview.append("  │  ", style="#3f3f46")
+            preview.append(cmd.name, style="bold #4ade80" if cmd.name.startswith(":") else "bold #e4e4e7")
             if cmd.arg_hint:
-                preview.append(f" {cmd.arg_hint}", style="#64748b")
-            preview.append(f" {cmd.description}", style="#cbd5e1")
+                preview.append(f" {cmd.arg_hint}", style="#52525b")
+            preview.append(f" {cmd.description}", style="#a1a1aa")
         if len(candidates) > 5:
-            preview.append(f"  (+{len(candidates) - 5} more)", style="#64748b")
+            preview.append(f"  (+{len(candidates) - 5} more)", style="#52525b")
 
         bar.update(preview)
         bar.add_class("visible")
@@ -770,6 +781,8 @@ class AgWrapApp(App[None]):
 
         if cmd == ":help":
             self._print_help()
+        elif cmd == ":sessions":
+            self.action_open_sessions()
         elif cmd == ":new":
             self.action_new_session()
         elif cmd == ":close":
@@ -779,11 +792,8 @@ class AgWrapApp(App[None]):
                 self._write_wrapper_note("Usage: :rename <title>", error=True)
             elif self.active_session is not None:
                 self.active_session.title = arg
-                self._refresh_sidebar_items()
                 self._update_banner()
                 self._write_wrapper_note(f"Session renamed to «{arg}».")
-        elif cmd == ":sidebar":
-            self.action_toggle_sidebar()
         elif cmd == ":thought":
             self.action_toggle_thinking()
         elif cmd == ":refresh":
@@ -808,11 +818,14 @@ class AgWrapApp(App[None]):
         elif cmd == ":diff":
             lower_arg = arg.lower()
             if lower_arg in ("full", "fullscreen"):
-                self._apply_layout_mode("fullscreen-diff")
-            elif lower_arg == "split":
-                self._apply_layout_mode("split")
-            elif lower_arg in ("off", "hide"):
-                self._apply_layout_mode("agent-only")
+                self._diff_user_dismissed = False
+                self._apply_diff_state(open=True, fullscreen=True)
+            elif lower_arg in ("open", "split"):
+                self._diff_user_dismissed = False
+                self._apply_diff_state(open=True, fullscreen=False)
+            elif lower_arg in ("off", "hide", "close"):
+                self._diff_user_dismissed = True
+                self._apply_diff_state(open=False, fullscreen=False)
             else:
                 self.action_toggle_diff()
         elif cmd in (":quit", ":q", ":exit"):
@@ -825,24 +838,24 @@ class AgWrapApp(App[None]):
 
     def _print_help(self) -> None:
         stream = self.query_one("#agent-stream", RichLog)
-        stream.write(Text("── Wrapper Commands (:) ──────────────────────────────", style="bold #5eead4"))
+        stream.write(Text("── Wrapper Commands (:) ──────────────────────────────", style="bold #f4f4f5"))
         for c in WRAPPER_COMMANDS:
             line = Text()
             hint = f" {c.arg_hint}" if c.arg_hint else ""
-            line.append(f"  {c.name + hint:<20}", style="bold #6ee7b7")
-            line.append(c.description, style="#edf2f7")
+            line.append(f"  {c.name + hint:<22}", style="bold #4ade80")
+            line.append(c.description, style="#d4d4d8")
             stream.write(line)
         stream.write(
             Text(
                 f"── Agent Commands (/) · {self.adapter.display_name} ─────────────",
-                style="bold #c4b5fd",
+                style="bold #f4f4f5",
             )
         )
         for c in self.available_agent_commands():
             line = Text()
             hint = f" {c.arg_hint}" if c.arg_hint else ""
-            line.append(f"  {c.name + hint:<20}", style="bold #7dd3fc")
-            line.append(c.description, style="#edf2f7")
+            line.append(f"  {c.name + hint:<22}", style="bold #e4e4e7")
+            line.append(c.description, style="#a1a1aa")
             stream.write(line)
 
     async def _stage_current(self, force_stage: bool | None = None) -> None:
@@ -858,22 +871,6 @@ class AgWrapApp(App[None]):
             ok, msg = await unstage_file(self.cwd, change.path)
         self._write_wrapper_note(msg, error=not ok)
         await self.refresh_git_state(force=True)
-
-    async def on_button_pressed(self, event: Button.Pressed) -> None:
-        bid = event.button.id
-        if bid == "btn-new-session":
-            self.action_new_session()
-        elif bid == "btn-stage":
-            await self.action_stage_toggle()
-        elif bid == "btn-revert":
-            await self.action_revert_selected()
-        elif bid == "btn-next-hunk":
-            self.action_next_hunk()
-        elif bid == "btn-refresh":
-            await self.action_refresh_diffs()
-
-    def on_thinking_panel_toggle_requested(self, _event: ThinkingPanel.ToggleRequested) -> None:
-        self.action_toggle_thinking()
 
     async def on_diff_explorer_pane_stage_toggle_requested(
         self, _event: DiffExplorerPane.StageToggleRequested
@@ -900,23 +897,32 @@ class AgWrapApp(App[None]):
     ) -> None:
         self.action_prev_hunk()
 
-    def on_diff_explorer_pane_exit_fullscreen_requested(
-        self, _event: DiffExplorerPane.ExitFullscreenRequested
+    def on_diff_explorer_pane_fullscreen_toggle_requested(
+        self, _event: DiffExplorerPane.FullscreenToggleRequested
     ) -> None:
-        if self._layout_mode == "fullscreen-diff":
-            self._apply_layout_mode("split")
+        self._diff_user_dismissed = False
+        self._apply_diff_state(open=True, fullscreen=not self._diff_fullscreen)
+
+    def on_diff_explorer_pane_exit_diff_requested(
+        self, _event: DiffExplorerPane.ExitDiffRequested
+    ) -> None:
+        if self._diff_fullscreen:
+            self._apply_diff_state(open=True, fullscreen=False)
+        else:
             self.query_one("#command-input", CommandInput).focus()
 
-    def _apply_layout_mode(self, mode: str) -> None:
-        self._layout_mode = mode
+    def _apply_diff_state(self, *, open: bool, fullscreen: bool) -> None:
+        self._diff_open = open
+        self._diff_fullscreen = open and fullscreen
+
         stream_pane = self.query_one("#stream-pane", Vertical)
         diff_pane = self.query_one("#diff-pane", DiffExplorerPane)
 
-        if mode == "split":
+        if not self._diff_open:
             stream_pane.remove_class("hidden")
-            diff_pane.remove_class("hidden")
+            diff_pane.add_class("hidden")
             diff_pane.remove_class("fullscreen")
-        elif mode == "fullscreen-diff":
+        elif self._diff_fullscreen:
             stream_pane.add_class("hidden")
             diff_pane.remove_class("hidden")
             diff_pane.add_class("fullscreen")
@@ -924,26 +930,45 @@ class AgWrapApp(App[None]):
                 self.query_one("#file-list", ListView).focus()
             else:
                 self.query_one("#diff-view", RichLog).focus()
-        else:  # agent-only
+        else:
             stream_pane.remove_class("hidden")
-            diff_pane.add_class("hidden")
+            diff_pane.remove_class("hidden")
             diff_pane.remove_class("fullscreen")
-            self.query_one("#command-input", CommandInput).focus()
 
         self._update_banner()
 
     def action_toggle_diff(self) -> None:
-        order = ("split", "fullscreen-diff", "agent-only")
-        nxt = order[(order.index(self._layout_mode) + 1) % len(order)]
-        self._apply_layout_mode(nxt)
-
-    def action_toggle_sidebar(self) -> None:
-        sidebar = self.query_one("#sessions-sidebar", Vertical)
-        self._sidebar_visible = not self._sidebar_visible
-        if self._sidebar_visible:
-            sidebar.remove_class("hidden")
+        if self._diff_open:
+            self._diff_user_dismissed = True
+            self._apply_diff_state(open=False, fullscreen=False)
+            self.query_one("#command-input", CommandInput).focus()
         else:
-            sidebar.add_class("hidden")
+            self._diff_user_dismissed = False
+            self._apply_diff_state(open=True, fullscreen=False)
+
+    def action_open_sessions(self) -> None:
+        if isinstance(self.screen, SessionsModal):
+            return
+
+        def _on_modal_result(result: tuple[str, str | None] | None) -> None:
+            if self._unmounting:
+                return
+            if result is None:
+                if self.active_session is not None:
+                    self.query_one("#command-input", CommandInput).focus()
+                return
+            action, sid = result
+            if action == "switch" and sid is not None:
+                self.run_worker(self._switch_and_focus(sid), exclusive=False)
+            elif action == "new":
+                self.action_new_session()
+            elif action == "close" and sid is not None:
+                self.run_worker(self._close_session_by_id(sid), exclusive=False)
+
+        self.push_screen(
+            SessionsModal(self.sessions, self._active_session_id),
+            _on_modal_result,
+        )
 
     def action_toggle_thinking(self) -> None:
         sess = self.active_session
@@ -973,29 +998,39 @@ class AgWrapApp(App[None]):
                 self._on_launcher_result,
             )
 
-    async def action_close_session(self) -> None:
-        sess = self.active_session
-        if sess is None:
+    async def _close_session_by_id(self, session_id: str) -> None:
+        target = next((s for s in self.sessions if s.id == session_id), None)
+        if target is None:
             return
-        await sess.stop()
-        self.sessions = [s for s in self.sessions if s.id != sess.id]
-        self._active_session_id = None
-        await self._rebuild_sidebar()
-        if self.sessions:
-            await self.switch_session(self.sessions[0].id)
+        await target.stop()
+        self.sessions = [s for s in self.sessions if s.id != session_id]
+        if self._active_session_id == session_id:
+            self._active_session_id = None
+
+        self._sync_banner_timer()
+        if self._active_session_id is None:
+            if self.sessions:
+                await self._switch_and_focus(self.sessions[0].id)
+            else:
+                self.query_one("#agent-stream", RichLog).clear()
+                self.query_one("#ascii-fx", AsciiAtmosphere).set_agent_state(
+                    AgentState.STOPPED, instant=True
+                )
+                self.query_one("#thinking-panel", ThinkingPanel).sync_from_session(None)
+                self._sync_live_preview(None)
+                self._update_banner()
+                self.action_new_session()
         else:
-            self.query_one("#agent-stream", RichLog).clear()
-            self.query_one("#ascii-fx", AsciiAtmosphere).set_agent_state(
-                AgentState.STOPPED, instant=True
-            )
-            self.query_one("#thinking-panel", ThinkingPanel).sync_from_session(None)
-            self._sync_live_preview(None)
             self._update_banner()
-            self.action_new_session()
+            self.query_one("#command-input", CommandInput).focus()
+
+    async def action_close_session(self) -> None:
+        if self._active_session_id is not None:
+            await self._close_session_by_id(self._active_session_id)
 
     async def action_switch_slot(self, index: int) -> None:
         if 0 <= index < len(self.sessions):
-            await self.switch_session(self.sessions[index].id)
+            await self._switch_and_focus(self.sessions[index].id)
 
     async def action_refresh_diffs(self) -> None:
         await self.refresh_git_state(force=True)
@@ -1040,7 +1075,6 @@ class AgWrapApp(App[None]):
         sess.state_detail = ""
         self.query_one("#ascii-fx", AsciiAtmosphere).set_agent_state(AgentState.STOPPED)
         self._update_banner()
-        self._refresh_sidebar_items()
         sess.append_note("Agent stopped.")
 
     async def action_start_agent(self) -> None:
@@ -1051,7 +1085,7 @@ class AgWrapApp(App[None]):
         if sess.transport.is_running:
             self._write_wrapper_note("Active agent process is already running.")
             return
-        cols = max(40, int(self.size.width * 0.50)) if self.size.width else 80
+        cols = max(40, int(self.size.width * 0.56)) if self.size.width else 80
         rows = max(12, self.size.height - 9) if self.size.height else 28
         await sess.start(rows=rows, cols=cols)
 
@@ -1061,7 +1095,7 @@ class AgWrapApp(App[None]):
             self.action_new_session()
             return
         sess.append_note("Restarting active agent...")
-        cols = max(40, int(self.size.width * 0.50)) if self.size.width else 80
+        cols = max(40, int(self.size.width * 0.56)) if self.size.width else 80
         rows = max(12, self.size.height - 9) if self.size.height else 28
         await sess.restart(rows=rows, cols=cols)
 
@@ -1074,16 +1108,13 @@ class AgWrapApp(App[None]):
 
     def action_cycle_focus(self) -> None:
         inp = self.query_one("#command-input", CommandInput)
-        session_list = self.query_one("#session-list", ListView)
         file_list = self.query_one("#file-list", ListView)
         diff_view = self.query_one("#diff-view", RichLog)
 
         order = []
-        if self._layout_mode != "fullscreen-diff":
+        if not self._diff_fullscreen:
             order.append(inp)
-        if self._sidebar_visible and self._layout_mode != "fullscreen-diff":
-            order.append(session_list)
-        if self._layout_mode != "agent-only":
+        if self._diff_open:
             order.extend([file_list, diff_view])
 
         if not order:
@@ -1102,9 +1133,9 @@ class AgWrapApp(App[None]):
         if self._poll_timer is not None:
             self._poll_timer.stop()
             self._poll_timer = None
-        if self._sidebar_timer is not None:
-            self._sidebar_timer.stop()
-            self._sidebar_timer = None
+        if self._banner_timer is not None:
+            self._banner_timer.stop()
+            self._banner_timer = None
         if self.sessions:
             await asyncio.gather(*(s.stop() for s in self.sessions), return_exceptions=True)
         self.exit()
