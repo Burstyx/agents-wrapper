@@ -63,6 +63,22 @@ class PermissionRequestEvent:
 
 
 @dataclass(frozen=True)
+class ThinkingDeltaEvent:
+    text: str
+
+
+@dataclass(frozen=True)
+class ThinkingBlockEvent:
+    text: str
+
+
+@dataclass(frozen=True)
+class ActivityEvent:
+    state: str
+    detail: str = ""
+
+
+@dataclass(frozen=True)
 class NoticeEvent:
     text: str
     is_error: bool = False
@@ -77,6 +93,9 @@ AgentEvent = (
     SessionInitEvent
     | TextDeltaEvent
     | AssistantMessageEvent
+    | ThinkingDeltaEvent
+    | ThinkingBlockEvent
+    | ActivityEvent
     | ToolCallEvent
     | ToolResultEvent
     | TurnResultEvent

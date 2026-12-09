@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shlex
+import shutil
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -48,7 +49,7 @@ ADAPTERS: dict[str, AgentAdapter] = {
         name="mock",
         display_name="Mock Agent (PoC Demo)",
         default_cmd=[sys.executable, "-m", "agwrap.mock_agent"],
-        transport="pty",
+        transport="mock-stream",
         commands=[
             AgentCommand("/help", "Show mock agent commands"),
             AgentCommand("/status", "Inspect workspace & simulated context"),
@@ -156,18 +157,36 @@ ADAPTERS: dict[str, AgentAdapter] = {
 
 WRAPPER_COMMANDS: list[AgentCommand] = [
     AgentCommand(":help", "Show wrapper & agent commands in the stream"),
+    AgentCommand(":new", "Open Agent Launcher to start a new parallel session (Ctrl+N)"),
+    AgentCommand(":close", "Close the active session and stop its process"),
+    AgentCommand(":rename", "Rename active session", takes_args=True, arg_hint="<title>"),
+    AgentCommand(":sidebar", "Toggle the parallel sessions sidebar (Ctrl+B)"),
+    AgentCommand(":thought", "Expand/collapse the agent thought trail (Ctrl+T)"),
     AgentCommand(":refresh", "Force refresh Git status and diffs"),
     AgentCommand(":stage", "Stage the currently selected file"),
     AgentCommand(":unstage", "Unstage the currently selected file"),
     AgentCommand(":revert", "Revert/delete the currently selected file (with confirm)"),
-    AgentCommand(":restart", "Restart the background agent process"),
-    AgentCommand(":stop", "Stop the background agent process"),
-    AgentCommand(":start", "Start the background agent process if stopped"),
-    AgentCommand(":interrupt", "Send SIGINT (Ctrl+C) to the background agent"),
-    AgentCommand(":clear", "Clear the wrapper stream output"),
-    AgentCommand(":diff", "Toggle visibility of the Diff Explorer pane"),
-    AgentCommand(":quit", "Stop agent cleanly and exit agwrap"),
+    AgentCommand(":restart", "Restart the active agent process"),
+    AgentCommand(":stop", "Stop the active agent process"),
+    AgentCommand(":start", "Start the active agent process if stopped"),
+    AgentCommand(":interrupt", "Send SIGINT (Ctrl+C) to the active agent"),
+    AgentCommand(":clear", "Clear the active session stream output"),
+    AgentCommand(":diff", "Cycle diff layout (split / fullscreen / off)", takes_args=True, arg_hint="[full|split|off]"),
+    AgentCommand(":quit", "Stop all agents cleanly and exit agwrap"),
 ]
+
+
+def detect_installed_adapters() -> dict[str, bool]:
+    """Return availability per adapter name based on PATH inspection."""
+    availability: dict[str, bool] = {}
+    for name, adapter in ADAPTERS.items():
+        if name == "mock":
+            availability[name] = True
+        elif adapter.default_cmd:
+            availability[name] = shutil.which(adapter.default_cmd[0]) is not None
+        else:
+            availability[name] = False
+    return availability
 
 
 def _infer_adapter_from_cmd(cmd: list[str]) -> str:

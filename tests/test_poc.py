@@ -19,13 +19,18 @@ from agwrap.git_diff import (
     unstage_file,
 )
 from agwrap.process import PTYAgentProcess
+from agwrap.session import AgentState
 from agwrap.ui.app import AgWrapApp
+from agwrap.ui.ascii_fx import render_ascii_frame
 from agwrap.ui.widgets import (
+    AgentLauncherModal,
     CommandInput,
     DiffExplorerPane,
     FileChangeItem,
     PermissionModal,
+    SessionListItem,
     StatusBanner,
+    ThinkingPanel,
 )
 
 
@@ -220,7 +225,11 @@ async def test_tui_poc_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
             timeout=4.0,
         )
 
-        # Toggle diff pane with Ctrl+D
+        # Cycle layout with Ctrl+D: split -> fullscreen-diff -> agent-only -> split
+        await pilot.press("ctrl+d")
+        await pilot.pause()
+        assert diff_pane.has_class("fullscreen")
+
         await pilot.press("ctrl+d")
         await pilot.pause()
         assert diff_pane.has_class("hidden")
@@ -228,6 +237,7 @@ async def test_tui_poc_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         await pilot.press("ctrl+d")
         await pilot.pause()
         assert not diff_pane.has_class("hidden")
+        assert not diff_pane.has_class("fullscreen")
 
         # Clear stream with :clear
         assert len(stream.lines) > 0
@@ -565,4 +575,163 @@ for line in sys.stdin:
         assert len(diff_view.lines) > 0
 
     assert app.transport.is_running is False
+
+
+def test_ascii_atmosphere_states_and_dissolve() -> None:
+    thinking = render_ascii_frame(AgentState.THINKING, width=72, height=5, tick=3, detail="Plan").plain
+    responding = render_ascii_frame(AgentState.RESPONDING, width=72, height=5, tick=3).plain
+    writing = render_ascii_frame(AgentState.WRITING, width=72, height=5, tick=3, detail="Edit").plain
+    permission = render_ascii_frame(AgentState.PERMISSION, width=72, height=5, tick=3, detail="Bash").plain
+
+    assert "RÉFLEXION" in thinking
+    assert "RÉPONSE EN COURS" in responding
+    assert "ÉCRITURE" in writing
+    assert "APPROBATION REQUISE" in permission
+    assert len({thinking, responding, writing, permission}) == 4
+
+    solid_count = sum(1 for ch in writing if ch not in (" ", "\n"))
+    fading = render_ascii_frame(AgentState.WRITING, width=72, height=5, tick=3, dissolve=0.75).plain
+    fading_count = sum(1 for ch in fading if ch not in (" ", "\n"))
+    assert fading_count < solid_count
+
+    gone = render_ascii_frame(AgentState.WRITING, width=72, height=5, tick=3, dissolve=1.0).plain
+    assert gone == ""
+
+
+async def test_zero_config_launcher_and_multi_session_parallel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AGWRAP_FAST_MOCK", "1")
+    repo = tmp_path / "multi_ws"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / "README.md").write_text("# Multi\n", encoding="utf-8")
+    _git(repo, "add", "README.md")
+    _git(repo, "commit", "-m", "init")
+
+    app = AgWrapApp(cwd=repo, open_launcher=True)
+
+    async with app.run_test(size=(130, 38)) as pilot:
+        await pilot.pause()
+        # Zero-config startup opens AgentLauncherModal automatically
+        await _wait_until(lambda: isinstance(app.screen, AgentLauncherModal), timeout=4.0)
+
+        # Confirm default selection (Mock Agent when claude/agy aren't in PATH)
+        launcher_list = app.screen.query_one("#launcher-list", ListView)
+        mock_idx = next(
+            i for i, item in enumerate(launcher_list.children)
+            if item.adapter.name == "mock"
+        )
+        launcher_list.index = mock_idx
+        await pilot.press("enter")
+
+        await _wait_until(lambda: len(app.sessions) == 1 and app.sessions[0].transport.is_running, timeout=4.0)
+        s1 = app.sessions[0]
+
+        cmd_input = app.query_one("#command-input", CommandInput)
+        stream = app.query_one("#agent-stream", RichLog)
+        session_list = app.query_one("#session-list", ListView)
+
+        # Send prompt in Session 1
+        cmd_input.focus()
+        cmd_input.value = "First session prompt"
+        await pilot.press("enter")
+        await _wait_until(lambda: "First session prompt" in _stream_text(stream), timeout=4.0)
+
+        # Spawn 2nd parallel session
+        s2 = await app.create_session(
+            adapter=ADAPTERS["mock"],
+            cmd=list(ADAPTERS["mock"].default_cmd),
+            title="worker-two",
+        )
+        await _wait_until(lambda: s2.transport.is_running, timeout=4.0)
+        assert len(app.sessions) == 2
+        assert app.active_session is s2
+        assert len(list(session_list.children)) == 2
+        assert all(isinstance(c, SessionListItem) for c in session_list.children)
+
+        # Send distinct prompt in Session 2
+        cmd_input.value = "Second session prompt"
+        await pilot.press("enter")
+        await _wait_until(lambda: "Second session prompt" in _stream_text(stream), timeout=4.0)
+        assert "First session prompt" not in _stream_text(stream)
+
+        # Switch back to Session 1 with Alt+1 and verify isolated transcript
+        await pilot.press("alt+1")
+        await _wait_until(lambda: app.active_session is s1, timeout=4.0)
+        await pilot.pause()
+        assert "First session prompt" in _stream_text(stream)
+        assert "Second session prompt" not in _stream_text(stream)
+
+        # Switch to Session 2 with Alt+2
+        await pilot.press("alt+2")
+        await _wait_until(lambda: app.active_session is s2, timeout=4.0)
+
+    assert all(not s.transport.is_running for s in app.sessions)
+
+
+async def test_thinking_panel_and_fullscreen_diff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AGWRAP_FAST_MOCK", "1")
+    repo = tmp_path / "think_ws"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / "README.md").write_text("# Thinking\n", encoding="utf-8")
+    _git(repo, "add", "README.md")
+    _git(repo, "commit", "-m", "init")
+
+    adapter, cmd = resolve_adapter("mock", None)
+    app = AgWrapApp(adapter=adapter, cmd=cmd, cwd=repo)
+
+    async with app.run_test(size=(130, 38)) as pilot:
+        await pilot.pause()
+        cmd_input = app.query_one("#command-input", CommandInput)
+        thinking_panel = app.query_one("#thinking-panel", ThinkingPanel)
+        diff_pane = app.query_one("#diff-pane", DiffExplorerPane)
+        stream_pane = app.query_one("#stream-pane")
+        diff_view = app.query_one("#diff-view", RichLog)
+
+        cmd_input.focus()
+        cmd_input.value = "/demo-edit"
+        await pilot.press("enter")
+
+        await _wait_until(
+            lambda: (repo / ".agwrap_demo.py").exists()
+            and app.active_session is not None
+            and app.active_session.last_thinking is not None
+            and app.active_session.state == AgentState.IDLE,
+            timeout=5.0,
+        )
+        await pilot.pause()
+
+        # ThinkingPanel should be visible and auto-collapsed
+        assert thinking_panel.has_class("visible")
+        assert app.active_session.thinking_expanded is False
+        assert "▸ Pensée" in str(thinking_panel.render())
+
+        # Toggle expand with Ctrl+T
+        await pilot.press("ctrl+t")
+        await pilot.pause()
+        assert app.active_session.thinking_expanded is True
+        assert "▾ Pensée" in str(thinking_panel.render())
+
+        # Enter Fullscreen Diff with Ctrl+D
+        await pilot.press("ctrl+d")
+        await pilot.pause()
+        assert diff_pane.has_class("fullscreen")
+        assert stream_pane.has_class("hidden")
+        assert len(diff_view.lines) > 0
+        # Dual line-number gutter present in rendered diff
+        diff_text = _stream_text(diff_view)
+        assert "│" in diff_text
+
+        # Escape from fullscreen diff returns to split mode
+        await pilot.press("escape")
+        await pilot.pause()
+        assert not diff_pane.has_class("fullscreen")
+        assert not stream_pane.has_class("hidden")
+
+    assert app.process.is_running is False
+
 

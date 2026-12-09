@@ -15,7 +15,7 @@ from agwrap.ui.app import AgWrapApp
 def _print_adapters() -> None:
     print("Available agwrap adapters:\n")
     for name, adapter in ADAPTERS.items():
-        cmd_preview = " ".join(adapter.default_cmd) if name != "mock" else "python -m agwrap.mock_agent"
+        cmd_preview = " ".join(adapter.default_cmd) if name != "mock" else "python -m agwrap.mock_agent --stream-json"
         print(f"  {name:<10} {adapter.display_name} [{adapter.transport}] (default: {cmd_preview})")
         slash_names = ", ".join(c.name for c in adapter.commands)
         print(f"             Slash commands: {slash_names}\n")
@@ -28,7 +28,7 @@ def _print_adapters() -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="agwrap",
-        description="Wrap a background CLI coding agent in a productive split-pane terminal UI with live Git diffs.",
+        description="Minimalist, multi-session terminal wrapper for Claude Code, Antigravity CLI, and other agents.",
     )
     parser.add_argument(
         "--cmd",
@@ -40,11 +40,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--adapter",
         choices=list(ADAPTERS.keys()),
         default=None,
-        help="Adapter profile for transport, slash commands, and hints (default: 'mock' or inferred from --cmd).",
+        help="Adapter profile for transport, slash commands, and hints (inferred from --cmd when omitted).",
+    )
+    parser.add_argument(
+        "--demo",
+        action="store_true",
+        help="Start immediately with the built-in zero-token Mock Agent (skipping the launcher).",
     )
     parser.add_argument(
         "--transport",
-        choices=["auto", "pty", "claude-stream", "agy-stream"],
+        choices=["auto", "pty", "claude-stream", "agy-stream", "mock-stream"],
         default="auto",
         help="Override agent transport protocol (default: auto based on adapter).",
     )
@@ -92,8 +97,20 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Error: --cwd path is not an existing directory: {cwd}", file=sys.stderr)
         return 2
 
+    if args.cmd is None and args.adapter is None and not args.demo:
+        app = AgWrapApp(
+            cwd=cwd,
+            transport_override=args.transport,
+            model=args.model,
+            permission_mode=args.permission_mode,
+            open_launcher=True,
+        )
+        app.run()
+        return 0
+
+    target_adapter = args.adapter or ("mock" if args.demo and args.cmd is None else None)
     try:
-        adapter, cmd = resolve_adapter(args.adapter, args.cmd)
+        adapter, cmd = resolve_adapter(target_adapter, args.cmd)
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
@@ -105,6 +122,7 @@ def main(argv: list[str] | None = None) -> int:
         transport_override=args.transport,
         model=args.model,
         permission_mode=args.permission_mode,
+        open_launcher=False,
     )
     app.run()
     return 0

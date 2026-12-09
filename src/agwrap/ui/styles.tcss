@@ -1,54 +1,114 @@
 Screen {
-    background: #0f111a;
-    color: #c0caf5;
+    background: #1f2430;
+    color: #edf2f7;
     layout: vertical;
 }
 
 #status-banner {
-    height: 3;
-    background: #161925;
-    border-bottom: solid #292e42;
+    height: 1;
+    background: #262c3a;
+    color: #edf2f7;
     padding: 0 2;
-    content-align: left middle;
+    border-bottom: solid #323a4b;
 }
 
 #workspace {
     height: 1fr;
+    background: #1f2430;
+}
+
+#sessions-sidebar {
+    width: 26;
+    height: 1fr;
+    background: #232936;
+    border-right: solid #323a4b;
+    padding: 0;
+}
+
+#sessions-sidebar.hidden {
+    display: none;
+}
+
+#sidebar-header {
+    height: 2;
     padding: 0 1;
+    background: #262c3a;
+    color: #94a3b8;
+    border-bottom: solid #323a4b;
+    content-align: left middle;
+    text-style: bold;
+}
+
+#session-list {
+    height: 1fr;
+    background: #232936;
+    padding: 0;
+}
+
+SessionListItem {
+    height: 3;
+    padding: 0 1;
+    border-bottom: solid #2b3242;
+}
+
+#btn-new-session {
+    width: 100%;
+    margin: 1 1;
 }
 
 #stream-pane {
-    width: 58%;
-    height: 1fr;
-    background: #131622;
-    border: round #292e42;
-    padding: 0 1;
-    margin: 1 1 0 0;
-}
-
-#stream-pane.expanded {
     width: 1fr;
-    margin: 1 0 0 0;
+    height: 1fr;
+    background: #1f2430;
+    padding: 0 1;
 }
 
-#stream-pane:focus-within {
-    border: round #7aa2f7;
+#stream-pane.hidden {
+    display: none;
+}
+
+#ascii-fx {
+    height: 5;
+    background: #1f2430;
+    margin: 0 1;
+    display: none;
+}
+
+#ascii-fx.visible {
+    display: block;
 }
 
 #agent-stream {
     height: 1fr;
-    background: #131622;
+    background: #1f2430;
     scrollbar-gutter: stable;
     padding: 0 1;
+}
+
+#thinking-panel {
+    height: auto;
+    max-height: 9;
+    overflow-y: auto;
+    background: #262c3a;
+    color: #c4b5fd;
+    border-left: heavy #c4b5fd;
+    padding: 0 1;
+    margin: 0 1;
+    display: none;
+}
+
+#thinking-panel.visible {
+    display: block;
 }
 
 #live-stream-preview {
     height: auto;
     max-height: 3;
-    background: #181c2c;
-    color: #c0caf5;
-    border-left: heavy #7aa2f7;
+    background: #252d3c;
+    color: #edf2f7;
+    border-left: heavy #5eead4;
     padding: 0 1;
+    margin: 0 1;
     display: none;
 }
 
@@ -57,28 +117,42 @@ Screen {
 }
 
 #diff-pane {
-    width: 42%;
+    width: 40%;
     height: 1fr;
-    background: #131622;
-    border: round #292e42;
-    padding: 0 1;
-    margin: 1 0 0 0;
-}
-
-#diff-pane:focus-within {
-    border: round #7aa2f7;
+    background: #232936;
+    border-left: solid #323a4b;
+    layout: vertical;
 }
 
 #diff-pane.hidden {
     display: none;
 }
 
+#diff-pane.fullscreen {
+    width: 1fr;
+    border-left: none;
+    layout: horizontal;
+}
+
 #file-list {
-    height: 32%;
+    height: 28%;
     min-height: 4;
-    background: #161925;
-    border-bottom: solid #292e42;
+    background: #262c3a;
+    border-bottom: solid #323a4b;
     padding: 0;
+}
+
+#diff-pane.fullscreen #file-list {
+    width: 32;
+    height: 1fr;
+    border-bottom: none;
+    border-right: solid #323a4b;
+}
+
+#diff-content-col {
+    width: 1fr;
+    height: 1fr;
+    layout: vertical;
 }
 
 FileChangeItem {
@@ -87,28 +161,28 @@ FileChangeItem {
 }
 
 ListView > ListItem.--highlight {
-    background: #24283b;
+    background: #30384b;
 }
 
 #diff-meta {
     height: 1;
-    color: #7aa2f7;
-    background: #161925;
+    color: #5eead4;
+    background: #262c3a;
     padding: 0 1;
     text-style: bold;
 }
 
 #diff-view {
     height: 1fr;
-    background: #11131d;
+    background: #1d222d;
     scrollbar-gutter: stable;
     padding: 0 1;
 }
 
 #diff-actions {
     height: 2;
-    background: #161925;
-    border-top: solid #292e42;
+    background: #262c3a;
+    border-top: solid #323a4b;
     padding: 0 1;
     align: left middle;
 }
@@ -126,8 +200,8 @@ ListView > ListItem.--highlight {
 
 #suggestions {
     height: 1;
-    background: #1a1f33;
-    color: #9aa5ce;
+    background: #2a3142;
+    color: #cbd5e1;
     padding: 0 2;
     display: none;
 }
@@ -138,51 +212,52 @@ ListView > ListItem.--highlight {
 
 #prompt-row {
     height: 3;
-    background: #161925;
-    border: round #292e42;
+    background: #262c3a;
+    border: round #3a4459;
     padding: 0 1;
     align: left middle;
 }
 
 #prompt-row:focus-within {
-    border: round #7aa2f7;
+    border: round #5eead4;
 }
 
 #prompt-prefix {
     width: 2;
     height: 1;
-    color: #7aa2f7;
+    color: #5eead4;
     text-style: bold;
 }
 
 #command-input {
     width: 1fr;
     background: transparent;
+    color: #edf2f7;
     border: none;
     padding: 0;
 }
 
-ConfirmRevertModal, PermissionModal {
+ConfirmRevertModal, PermissionModal, AgentLauncherModal {
     align: center middle;
-    background: rgba(10, 12, 20, 0.78);
+    background: rgba(20, 24, 34, 0.72);
 }
 
 #revert-dialog {
     width: 58;
     height: auto;
     padding: 1 2;
-    background: #1a1f33;
-    border: round #f7768e;
+    background: #262c3a;
+    border: round #fda4af;
 }
 
 #revert-title {
     text-style: bold;
-    color: #f7768e;
+    color: #fda4af;
     margin-bottom: 1;
 }
 
 #revert-body {
-    color: #c0caf5;
+    color: #edf2f7;
     margin-bottom: 1;
 }
 
@@ -200,25 +275,25 @@ ConfirmRevertModal, PermissionModal {
     max-width: 92%;
     height: auto;
     padding: 1 2;
-    background: #1a1f33;
-    border: round #e0af68;
+    background: #262c3a;
+    border: round #fcd34d;
 }
 
 #perm-title {
     text-style: bold;
-    color: #e0af68;
+    color: #fcd34d;
     margin-bottom: 1;
 }
 
 #perm-reason {
-    color: #a9b1d6;
+    color: #cbd5e1;
     margin-bottom: 1;
 }
 
 #perm-params {
-    background: #11131d;
-    color: #c0caf5;
-    border: solid #292e42;
+    background: #1d222d;
+    color: #edf2f7;
+    border: solid #323a4b;
     padding: 1;
     max-height: 14;
     overflow-y: auto;
@@ -234,7 +309,70 @@ ConfirmRevertModal, PermissionModal {
     margin-left: 1;
 }
 
+#launcher-dialog {
+    width: 72;
+    max-width: 92%;
+    height: auto;
+    padding: 1 2;
+    background: #262c3a;
+    border: round #5eead4;
+}
+
+#launcher-title {
+    text-style: bold;
+    color: #5eead4;
+    margin-bottom: 0;
+}
+
+#launcher-subtitle {
+    color: #94a3b8;
+    margin-bottom: 1;
+}
+
+#launcher-list {
+    height: auto;
+    max-height: 12;
+    background: #1f2430;
+    border: solid #323a4b;
+    margin-bottom: 1;
+}
+
+LauncherItem {
+    height: 2;
+    padding: 0 1;
+}
+
+#launcher-options {
+    height: 3;
+    margin-bottom: 1;
+    align: left middle;
+}
+
+#launcher-model {
+    width: 1fr;
+    margin-right: 1;
+    background: #1f2430;
+    border: solid #3a4459;
+    padding: 0 1;
+}
+
+#launcher-mode {
+    width: 1fr;
+    background: #1f2430;
+    border: solid #3a4459;
+    padding: 0 1;
+}
+
+#launcher-buttons {
+    height: auto;
+    align: right middle;
+}
+
+#launcher-buttons Button {
+    margin-left: 1;
+}
+
 Footer {
-    background: #161925;
-    color: #a9b1d6;
+    background: #262c3a;
+    color: #94a3b8;
 }

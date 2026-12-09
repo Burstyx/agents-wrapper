@@ -13,6 +13,7 @@ from typing import Any, Callable
 
 from agwrap.adapters import AgentAdapter
 from agwrap.events import (
+    ActivityEvent,
     AgentEvent,
     AssistantMessageEvent,
     NoticeEvent,
@@ -20,6 +21,8 @@ from agwrap.events import (
     RawLineEvent,
     SessionInitEvent,
     TextDeltaEvent,
+    ThinkingBlockEvent,
+    ThinkingDeltaEvent,
     ToolCallEvent,
     ToolResultEvent,
     TurnResultEvent,
@@ -555,6 +558,7 @@ class ClaudeStreamTransport(NDJSONTransport):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._streamed_in_turn = False
+        self._streamed_thinking_in_turn = False
         self._rendered_any_text_in_turn = False
         self._seen_tool_ids: set[str] = set()
         self._tool_names_by_id: dict[str, str] = {}
@@ -578,6 +582,7 @@ class ClaudeStreamTransport(NDJSONTransport):
 
     async def send_user_input(self, text: str) -> None:
         self._streamed_in_turn = False
+        self._streamed_thinking_in_turn = False
         self._rendered_any_text_in_turn = False
         await self._write_json(
             {
@@ -630,6 +635,7 @@ class ClaudeStreamTransport(NDJSONTransport):
                 sid = str(obj.get("session_id") or "")
                 self._session_id = sid
                 self._streamed_in_turn = False
+                self._streamed_thinking_in_turn = False
                 self._rendered_any_text_in_turn = False
                 raw_cmds = obj.get("slash_commands") or []
                 cmds = [
@@ -646,18 +652,27 @@ class ClaudeStreamTransport(NDJSONTransport):
                         slash_commands=cmds,
                     )
                 )
+            elif subtype == "status":
+                status_val = str(obj.get("status") or "Working...")
+                self._on_event(ActivityEvent("thinking", status_val))
             return
 
         if msg_type == "stream_event":
             ev = obj.get("event") or {}
             if ev.get("type") == "content_block_delta":
                 delta = ev.get("delta") or {}
-                if delta.get("type") == "text_delta":
+                dtype = delta.get("type")
+                if dtype == "text_delta":
                     chunk = delta.get("text")
                     if chunk:
                         self._streamed_in_turn = True
                         self._rendered_any_text_in_turn = True
                         self._on_event(TextDeltaEvent(str(chunk)))
+                elif dtype == "thinking_delta":
+                    tchunk = delta.get("thinking")
+                    if tchunk:
+                        self._streamed_thinking_in_turn = True
+                        self._on_event(ThinkingDeltaEvent(str(tchunk)))
             return
 
         if msg_type == "assistant":
@@ -667,7 +682,13 @@ class ClaudeStreamTransport(NDJSONTransport):
                 if not isinstance(block, dict):
                     continue
                 btype = block.get("type")
-                if btype == "text":
+                if btype == "thinking":
+                    thk = str(block.get("thinking") or "")
+                    if self._streamed_thinking_in_turn:
+                        self._streamed_thinking_in_turn = False
+                    elif thk:
+                        self._on_event(ThinkingBlockEvent(thk))
+                elif btype == "text":
                     txt = str(block.get("text") or "")
                     if self._streamed_in_turn:
                         # Text was already streamed via content_block_delta.
@@ -743,6 +764,7 @@ class ClaudeStreamTransport(NDJSONTransport):
 
         if msg_type == "result":
             self._streamed_in_turn = False
+            self._streamed_thinking_in_turn = False
             is_err = bool(obj.get("is_error"))
             subtype = str(obj.get("subtype") or ("error" if is_err else "success"))
             dur_ms = obj.get("duration_ms")
@@ -894,7 +916,16 @@ class AgyStreamTransport(NDJSONTransport):
             state = su.get("state")
             step_idx = su.get("step_index", -1)
 
-            if step_type == "agent_response":
+            if step_type == "user_input":
+                self._on_event(ActivityEvent("thinking", "Reasoning..."))
+            elif step_type in ("thinking", "thought", "plan", "planner_response"):
+                thk = su.get("thinking_delta") or su.get("thought") or su.get("text_delta")
+                if thk:
+                    self._on_event(ThinkingDeltaEvent(str(thk)))
+            elif step_type == "agent_response":
+                thk = su.get("thinking_delta") or su.get("thought")
+                if thk:
+                    self._on_event(ThinkingDeltaEvent(str(thk)))
                 delta = su.get("text_delta")
                 if delta:
                     self._rendered_any_text_in_turn = True
@@ -964,6 +995,29 @@ class AgyStreamTransport(NDJSONTransport):
             )
 
 
+class MockStreamTransport(AgyStreamTransport):
+    """Structured NDJSON transport for the built-in mock agent (--stream-json)."""
+
+    @property
+    def transport_name(self) -> str:
+        return "mock-stream"
+
+    def _launch_argv(self) -> list[str]:
+        argv = list(self.cmd)
+        if "--stream-json" not in argv:
+            argv.append("--stream-json")
+        return argv
+
+    async def send_user_input(self, text: str) -> None:
+        self._rendered_any_text_in_turn = False
+        await self._write_json(
+            {
+                "event": "user",
+                "message": {"content": text},
+            }
+        )
+
+
 def create_transport(
     adapter: AgentAdapter,
     cmd: list[str],
@@ -990,6 +1044,16 @@ def create_transport(
         )
     if chosen == "agy-stream":
         return AgyStreamTransport(
+            cmd=cmd,
+            cwd=cwd,
+            on_event=on_event,
+            on_exit=on_exit,
+            model=model,
+            permission_mode=permission_mode,
+            env=env,
+        )
+    if chosen == "mock-stream":
+        return MockStreamTransport(
             cmd=cmd,
             cwd=cwd,
             on_event=on_event,

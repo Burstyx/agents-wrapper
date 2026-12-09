@@ -376,22 +376,64 @@ async def revert_file(cwd: Path, change: FileChange) -> tuple[bool, str]:
     return True, f"Removed newly staged file {change.path}"
 
 
-def render_diff_rich(diff_text: str) -> Text:
-    """Render unified diff text into a styled Rich Text object."""
+def render_diff_with_hunks(diff_text: str) -> tuple[Text, list[int]]:
+    """Render unified diff with dual old/new line numbers and return hunk line indices."""
     rendered = Text(no_wrap=False)
+    hunk_lines: list[int] = []
     lines = diff_text.splitlines()
+    in_hunk = False
+    old_ln = 0
+    new_ln = 0
+
     for idx, line in enumerate(lines):
         suffix = "\n" if idx < len(lines) - 1 else ""
         if line.startswith("=== ["):
-            rendered.append(line + suffix, style="bold #bb9af7 on #1f2335")
-        elif line.startswith(("diff --git ", "index ", "new file", "deleted file", "--- ", "+++ ")):
-            rendered.append(line + suffix, style="#565f89")
-        elif line.startswith("@@ "):
-            rendered.append(line + suffix, style="bold #7aa2f7 on #1a2036")
-        elif line.startswith("+"):
-            rendered.append(line + suffix, style="#9ece6a on #132a1c")
+            in_hunk = False
+            rendered.append(line + suffix, style="bold #c4b5fd on #2b2942")
+            continue
+
+        if line.startswith(("diff --git ", "index ", "new file", "deleted file", "--- ", "+++ ")):
+            in_hunk = False
+            rendered.append(line + suffix, style="#6c7a96")
+            continue
+
+        match = _HUNK_HEADER_RE.match(line)
+        if match:
+            in_hunk = True
+            old_ln = int(match.group(1))
+            new_ln = int(match.group(3))
+            hunk_lines.append(idx)
+            rendered.append(line + suffix, style="bold #5eead4 on #253342")
+            continue
+
+        if not in_hunk:
+            rendered.append(line + suffix, style="#94a3b8")
+            continue
+
+        if line.startswith("+"):
+            gutter = f"     {new_ln:>4} │ "
+            new_ln += 1
+            rendered.append(gutter, style="#6c7a96 on #1c352d")
+            rendered.append(line + suffix, style="#6ee7b7 on #1c352d")
         elif line.startswith("-"):
-            rendered.append(line + suffix, style="#f7768e on #31171c")
+            gutter = f"{old_ln:>4}      │ "
+            old_ln += 1
+            rendered.append(gutter, style="#6c7a96 on #3a222b")
+            rendered.append(line + suffix, style="#fda4af on #3a222b")
+        elif line.startswith("\\"):
+            rendered.append("          │ ", style="#6c7a96")
+            rendered.append(line + suffix, style="#6c7a96")
         else:
-            rendered.append(line + suffix, style="#a9b1d6")
-    return rendered
+            gutter = f"{old_ln:>4} {new_ln:>4} │ "
+            old_ln += 1
+            new_ln += 1
+            rendered.append(gutter, style="#6c7a96")
+            rendered.append(line + suffix, style="#d8e1ee")
+
+    return rendered, hunk_lines
+
+
+def render_diff_rich(diff_text: str) -> Text:
+    """Render unified diff text into a styled Rich Text object."""
+    text, _ = render_diff_with_hunks(diff_text)
+    return text
