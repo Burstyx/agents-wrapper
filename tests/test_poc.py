@@ -21,7 +21,12 @@ from agwrap.git_diff import (
 from agwrap.process import PTYAgentProcess
 from agwrap.session import AgentState
 from agwrap.ui.app import AgWrapApp
-from agwrap.ui.ascii_fx import AtmosphericRichLog, render_ascii_frame
+from agwrap.ui.ascii_fx import (
+    AtmosphericRichLog,
+    render_ascii_cells,
+    render_ascii_frame,
+    render_blended_cells,
+)
 from agwrap.ui.widgets import (
     AgentLauncherModal,
     CommandInput,
@@ -32,6 +37,7 @@ from agwrap.ui.widgets import (
     SessionsModal,
     StatusBanner,
     ThinkingPanel,
+    TurnStatusLine,
 )
 
 
@@ -793,6 +799,231 @@ async def test_thinking_panel_and_diff_drawer_fullscreen(
         assert not stream_pane.has_class("hidden")
 
     assert app.process.is_running is False
+
+
+async def test_smooth_animation_fade_and_crossfade(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AGWRAP_FAST_MOCK", "1")
+    repo = tmp_path / "fade_ws"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / "README.md").write_text("# Fade\n", encoding="utf-8")
+    _git(repo, "add", "README.md")
+    _git(repo, "commit", "-m", "init")
+
+    # Unit-test blended cell rendering
+    from_rows = [
+        render_ascii_cells(AgentState.THINKING, y=y, width=60, height=8, tick=2.5)
+        for y in range(8)
+    ]
+    to_rows = [
+        render_ascii_cells(AgentState.WRITING, y=y, width=60, height=8, tick=2.5)
+        for y in range(8)
+    ]
+    b0 = [
+        render_blended_cells(
+            AgentState.THINKING, AgentState.WRITING, y=y, width=60, height=8, tick=2.5, blend=0.0, intensity=1.0
+        )
+        for y in range(8)
+    ]
+    b1 = [
+        render_blended_cells(
+            AgentState.THINKING, AgentState.WRITING, y=y, width=60, height=8, tick=2.5, blend=1.0, intensity=1.0
+        )
+        for y in range(8)
+    ]
+    b_mid = [
+        render_blended_cells(
+            AgentState.THINKING, AgentState.WRITING, y=y, width=60, height=8, tick=2.5, blend=0.5, intensity=1.0
+        )
+        for y in range(8)
+    ]
+    b_zero = render_blended_cells(
+        AgentState.THINKING, AgentState.WRITING, y=0, width=60, height=8, tick=2.5, blend=0.5, intensity=0.0
+    )
+
+    assert b0 == from_rows
+    assert b1 == to_rows
+    assert b_mid != from_rows and b_mid != to_rows
+    assert all(cell == (" ", None) for cell in b_zero)
+
+    adapter, cmd = resolve_adapter("mock", None)
+    app = AgWrapApp(adapter=adapter, cmd=cmd, cwd=repo)
+
+    async with app.run_test(size=(120, 30)) as pilot:
+        await pilot.pause()
+        stream = app.query_one("#agent-stream", AtmosphericRichLog)
+
+        # Smooth fade-in from IDLE
+        stream.set_agent_state(AgentState.THINKING)
+        assert 0.0 < stream.intensity < 1.0
+        assert stream.is_transitioning is True
+        prev_intensity = stream.intensity
+        for _ in range(12):
+            stream._advance_frame()
+            assert stream.intensity >= prev_intensity
+            prev_intensity = stream.intensity
+        assert stream.intensity == pytest.approx(1.0)
+        assert stream.is_transitioning is False
+
+        # Smooth cross-fade morph from THINKING -> WRITING
+        stream.set_agent_state(AgentState.WRITING)
+        assert stream.blend == 0.0
+        assert stream.is_transitioning is True
+        prev_blend = stream.blend
+        for _ in range(14):
+            stream._advance_frame()
+            assert stream.blend >= prev_blend
+            prev_blend = stream.blend
+        assert stream.blend == pytest.approx(1.0)
+        assert stream.is_transitioning is False
+
+        # Smooth fade-out back to IDLE
+        stream.set_agent_state(AgentState.IDLE)
+        assert stream.is_dissolving is True
+        assert stream.is_transitioning is True
+        assert stream.is_animating is True
+        for _ in range(20):
+            if not stream.is_animating:
+                break
+            stream._advance_frame()
+        assert stream.intensity == 0.0
+        assert stream.is_dissolving is False
+        assert stream.is_animating is False
+
+
+async def test_in_chat_status_written_on_message_and_lifecycle(tmp_path: Path) -> None:
+    repo = tmp_path / "chat_status_ws"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / "README.md").write_text("# Status\n", encoding="utf-8")
+    _git(repo, "add", "README.md")
+    _git(repo, "commit", "-m", "init")
+
+    flags = tmp_path / "flags"
+    flags.mkdir()
+    fake_agent = tmp_path / "fake_status_agent.py"
+    fake_agent.write_text(
+        f'''
+import json
+import sys
+import time
+from pathlib import Path
+
+FLAGS = Path({str(flags)!r})
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\\n")
+    sys.stdout.flush()
+
+def wait_flag(name):
+    p = FLAGS / name
+    while not p.exists():
+        time.sleep(0.01)
+
+emit({{
+    "type": "system",
+    "subtype": "init",
+    "session_id": "22222222-3333-4444-5555-666666666666",
+    "model": "claude-sonnet-5",
+    "permissionMode": "default",
+    "tools": ["Write"],
+}})
+
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    if msg.get("type") != "user":
+        continue
+    wait_flag("go_tool")
+    emit({{
+        "type": "assistant",
+        "message": {{
+            "id": "msg_1",
+            "role": "assistant",
+            "content": [{{
+                "type": "tool_use",
+                "id": "toolu_1",
+                "name": "Write",
+                "input": {{"file_path": "demo.py", "content": "x = 1\\n"}},
+            }}],
+        }},
+    }})
+    wait_flag("go_resp")
+    emit({{
+        "type": "assistant",
+        "message": {{
+            "id": "msg_2",
+            "role": "assistant",
+            "content": [{{"type": "text", "text": "Implemented demo.py"}}],
+        }},
+    }})
+    wait_flag("go_done")
+    emit({{
+        "type": "result",
+        "subtype": "success",
+        "is_error": False,
+        "duration_ms": 400,
+        "num_turns": 1,
+        "usage": {{"input_tokens": 50, "output_tokens": 25}},
+        "result": "Done",
+    }})
+''',
+        encoding="utf-8",
+    )
+
+    app = AgWrapApp(
+        adapter=ADAPTERS["claude"],
+        cmd=[sys.executable, str(fake_agent)],
+        cwd=repo,
+    )
+
+    async with app.run_test(size=(120, 36)) as pilot:
+        stream = app.query_one("#agent-stream", AtmosphericRichLog)
+        turn_status = app.query_one("#turn-status", TurnStatusLine)
+        cmd_input = app.query_one("#command-input", CommandInput)
+
+        await _wait_until(lambda: "Session 22222222 ready" in _stream_text(stream), timeout=4.0)
+        assert not turn_status.has_class("visible")
+
+        # Send a user message -> status must immediately appear in the chat
+        cmd_input.focus()
+        cmd_input.value = "Build demo.py"
+        await pilot.press("enter")
+
+        await _wait_until(
+            lambda: "Réflexion en cours" in _stream_text(stream) and turn_status.has_class("visible"),
+            timeout=4.0,
+        )
+        assert "Réflexion en cours" in str(turn_status.render())
+
+        # Advance to tool execution
+        (flags / "go_tool").write_text("1", encoding="utf-8")
+        await _wait_until(
+            lambda: "Écriture · Write" in _stream_text(stream)
+            and "Exécution · Write" in str(turn_status.render()),
+            timeout=4.0,
+        )
+
+        # Advance to assistant response
+        (flags / "go_resp").write_text("1", encoding="utf-8")
+        await _wait_until(
+            lambda: "Réponse en cours" in _stream_text(stream)
+            and "Implemented demo.py" in _stream_text(stream)
+            and "Réponse en cours" in str(turn_status.render()),
+            timeout=4.0,
+        )
+
+        # Finish turn -> live bottom line hides and ✓ Done is in stream
+        (flags / "go_done").write_text("1", encoding="utf-8")
+        await _wait_until(
+            lambda: "✓ Done" in _stream_text(stream) and not turn_status.has_class("visible"),
+            timeout=4.0,
+        )
+
+    assert app.transport.is_running is False
 
 
 

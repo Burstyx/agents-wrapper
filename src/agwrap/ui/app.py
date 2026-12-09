@@ -37,6 +37,7 @@ from agwrap.ui.widgets import (
     SessionsModal,
     StatusBanner,
     ThinkingPanel,
+    TurnStatusLine,
 )
 
 OBSIDIAN_THEME = Theme(
@@ -258,6 +259,7 @@ class AgWrapApp(App[None]):
                 )
                 yield ThinkingPanel(id="thinking-panel", markup=False)
                 yield Static("", id="live-stream-preview", markup=False)
+                yield TurnStatusLine(id="turn-status", markup=False)
             with DiffExplorerPane(id="diff-pane"):
                 yield ListView(id="file-list")
                 with Vertical(id="diff-content-col"):
@@ -404,6 +406,7 @@ class AgWrapApp(App[None]):
 
         self.query_one("#thinking-panel", ThinkingPanel).sync_from_session(target)
         self._sync_live_preview(target)
+        self._sync_turn_status(target)
         self._update_banner()
 
         inp = self.query_one("#command-input", CommandInput)
@@ -448,6 +451,13 @@ class AgWrapApp(App[None]):
             preview.update("")
             preview.remove_class("visible")
 
+    def _sync_turn_status(self, session: AgentSession | None) -> None:
+        if self._unmounting:
+            return
+        lines = self.query("#turn-status")
+        if lines:
+            lines.first(TurnStatusLine).sync_from_session(session)
+
     def _on_session_update(self, session: AgentSession, kind: str) -> None:
         if self._unmounting:
             return
@@ -481,6 +491,7 @@ class AgWrapApp(App[None]):
                     session.state,
                     detail=session.state_detail,
                 )
+            self._sync_turn_status(session)
             self._update_banner()
         elif kind == "permission":
             streams = self.query("#agent-stream")
@@ -489,9 +500,11 @@ class AgWrapApp(App[None]):
                     AgentState.PERMISSION,
                     detail=session.state_detail,
                 )
+            self._sync_turn_status(session)
             self._update_banner()
             self._prompt_session_permission(session)
         elif kind == "exit":
+            self._sync_turn_status(session)
             self._update_banner()
 
     def _prompt_session_permission(self, session: AgentSession) -> None:
@@ -1014,6 +1027,7 @@ class AgWrapApp(App[None]):
                 stream.set_agent_state(AgentState.STOPPED, instant=True)
                 self.query_one("#thinking-panel", ThinkingPanel).sync_from_session(None)
                 self._sync_live_preview(None)
+                self._sync_turn_status(None)
                 self._update_banner()
                 self.action_new_session()
         else:
@@ -1069,7 +1083,10 @@ class AgWrapApp(App[None]):
         await sess.transport.stop()
         sess.state = AgentState.STOPPED
         sess.state_detail = ""
+        sess.turn_started_at = None
+        sess._last_chat_phase = None
         self.query_one("#agent-stream", AtmosphericRichLog).set_agent_state(AgentState.STOPPED)
+        self._sync_turn_status(sess)
         self._update_banner()
         sess.append_note("Agent stopped.")
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 
 from rich.table import Table
 from rich.text import Text
@@ -335,6 +336,77 @@ class ThinkingPanel(Static):
 
         self.update(txt)
         self.add_class("visible")
+
+
+class TurnStatusLine(Static):
+    """Borderless live status line integrated at the bottom of the chat stream."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._session: AgentSession | None = None
+        self._tick: int = 0
+        self._timer: Timer | None = None
+
+    def on_unmount(self) -> None:
+        self._stop_timer()
+
+    def _stop_timer(self) -> None:
+        if self._timer is not None:
+            self._timer.stop()
+            self._timer = None
+
+    def sync_from_session(self, session: AgentSession | None) -> None:
+        self._session = session
+        if session is not None and session.state in ACTIVE_STATES:
+            self.add_class("visible")
+            if self._timer is None:
+                self._timer = self.set_interval(0.12, self._on_tick)
+            self._render_status()
+        else:
+            self._stop_timer()
+            self.remove_class("visible")
+            self.update("")
+
+    def _on_tick(self) -> None:
+        if self._session is None or self._session.state not in ACTIVE_STATES:
+            self.sync_from_session(self._session)
+            return
+        self._tick += 1
+        self._render_status()
+
+    def _render_status(self) -> None:
+        sess = self._session
+        if sess is None or sess.state not in ACTIVE_STATES:
+            self.update("")
+            return
+
+        txt = Text(no_wrap=True, overflow="ellipsis")
+        st = sess.state
+        detail = sess.state_detail
+        if st == AgentState.THINKING:
+            glyph = _SPINNER_FRAMES[self._tick % len(_SPINNER_FRAMES)]
+            txt.append(f"  {glyph} ", style="bold #d4d4d8")
+            if detail and detail not in ("working...", "reasoning..."):
+                txt.append(f"Réflexion · {detail}", style="#a1a1aa")
+            else:
+                txt.append("Réflexion en cours…", style="#a1a1aa")
+        elif st == AgentState.WRITING:
+            glyph = _SPINNER_FRAMES[self._tick % len(_SPINNER_FRAMES)]
+            txt.append(f"  {glyph} ", style="bold #4ade80")
+            txt.append(f"Exécution · {detail or 'outil'}…", style="#e4e4e7")
+        elif st == AgentState.RESPONDING:
+            glyph = _WAVE_FRAMES[self._tick % len(_WAVE_FRAMES)]
+            txt.append(f"  {glyph} ", style="bold #e4e4e7")
+            txt.append("Réponse en cours…", style="#e4e4e7")
+        elif st == AgentState.PERMISSION:
+            txt.append("  ⏳ ", style="bold #fbbf24")
+            txt.append(f"En attente d'approbation · {detail or 'outil'}", style="bold #fbbf24")
+
+        if sess.turn_started_at is not None:
+            elapsed = max(0.0, time.monotonic() - sess.turn_started_at)
+            txt.append(f"  {elapsed:.1f}s", style="#52525b")
+
+        self.update(txt)
 
 
 class FileChangeItem(ListItem):

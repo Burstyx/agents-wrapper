@@ -66,6 +66,18 @@ Screen {
     display: block;
 }
 
+#turn-status {
+    height: 1;
+    background: #09090b;
+    color: #a1a1aa;
+    padding: 0 2;
+    display: none;
+}
+
+#turn-status.visible {
+    display: block;
+}
+
 #diff-pane {
     width: 44%;
     height: 1fr;

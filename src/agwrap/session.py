@@ -104,6 +104,8 @@ class AgentSession:
         self.delta_buf: str = ""
         self.thinking_buf: str = ""
         self.thinking_started_at: float | None = None
+        self.turn_started_at: float | None = None
+        self._last_chat_phase: AgentState | None = None
         self.last_thinking: ThinkingEntry | None = None
         self.thinking_expanded: bool = False
         self.pending_permission: PermissionRequestEvent | None = None
@@ -140,6 +142,22 @@ class AgentSession:
         text.append(line, style="bold #f4f4f5")
         self._append_row(text)
 
+    def _log_chat_status(self, state: AgentState, detail: str = "") -> None:
+        if self.turn_started_at is None or state == self._last_chat_phase:
+            return
+        self._last_chat_phase = state
+        row = Text()
+        if state == AgentState.THINKING:
+            if detail and detail not in ("working...", "reasoning..."):
+                row.append(f"  ◈ Réflexion · {detail}", style="#71717a")
+            else:
+                row.append("  ◈ Réflexion en cours…", style="#71717a")
+        elif state == AgentState.RESPONDING:
+            row.append("  ≈ Réponse en cours…", style="#71717a")
+        else:
+            return
+        self._append_row(row)
+
     async def start(self, rows: int = 36, cols: int = 100) -> None:
         self._closed = False
         self.append_note(
@@ -158,6 +176,8 @@ class AgentSession:
     async def stop(self, timeout: float = 2.0) -> None:
         self._closed = True
         self._cancel_timers()
+        self.turn_started_at = None
+        self._last_chat_phase = None
         await self.transport.stop(timeout=timeout)
         if self.state not in (AgentState.EXITED, AgentState.STOPPED):
             self.state = AgentState.STOPPED
@@ -169,6 +189,8 @@ class AgentSession:
         self.delta_buf = ""
         self.raw_buf = ""
         self.thinking_buf = ""
+        self.turn_started_at = None
+        self._last_chat_phase = None
         self.pending_permission = None
         await self.start(rows=rows, cols=cols)
 
@@ -198,17 +220,23 @@ class AgentSession:
             )
             return
 
+        now = time.monotonic()
         self.thinking_buf = ""
         self.last_thinking = None
         self.thinking_expanded = False
-        self.thinking_started_at = time.monotonic()
-        self._set_state(AgentState.THINKING, "working...")
+        self.turn_started_at = now
+        self.thinking_started_at = now
+        self._last_chat_phase = None
+        self._set_state(AgentState.THINKING, "")
+        self._log_chat_status(AgentState.THINKING)
         self._emit("thinking")
 
         try:
             await self.transport.send_user_input(text)
         except Exception as exc:
             self.append_note(f"Failed sending input to agent: {exc}", error=True)
+            self.turn_started_at = None
+            self._last_chat_phase = None
             self._set_state(AgentState.IDLE, "")
 
     async def respond_permission(self, allow: bool, persist: bool) -> None:
@@ -226,9 +254,17 @@ class AgentSession:
             )
             label = "Allowed" if allow else "Denied"
             self.append_note(f"{label} {req.tool_name}", error=not allow)
-            self._set_state(AgentState.THINKING if allow else AgentState.IDLE, req.tool_name if allow else "")
+            if allow:
+                self._set_state(AgentState.THINKING, req.tool_name)
+                self._log_chat_status(AgentState.THINKING, req.tool_name)
+            else:
+                self.turn_started_at = None
+                self._last_chat_phase = None
+                self._set_state(AgentState.IDLE, "")
         except Exception as exc:
             self.append_note(f"Failed sending permission response: {exc}", error=True)
+            self.turn_started_at = None
+            self._last_chat_phase = None
             self._set_state(AgentState.IDLE, "")
 
     def _set_state(self, state: AgentState, detail: str = "") -> None:
@@ -291,6 +327,8 @@ class AgentSession:
             if st == AgentState.THINKING and self.thinking_started_at is None:
                 self.thinking_started_at = time.monotonic()
             self._set_state(st, event.detail or "working...")
+            if st == AgentState.THINKING:
+                self._log_chat_status(AgentState.THINKING, event.detail)
             return
 
         if isinstance(event, ThinkingDeltaEvent):
@@ -298,6 +336,7 @@ class AgentSession:
                 self.thinking_started_at = time.monotonic()
             self.thinking_buf += event.text
             self._set_state(AgentState.THINKING, "reasoning...")
+            self._log_chat_status(AgentState.THINKING)
             self._emit("thinking")
             return
 
@@ -312,6 +351,7 @@ class AgentSession:
         if isinstance(event, TextDeltaEvent):
             self._finalize_thinking()
             self._set_state(AgentState.RESPONDING, "")
+            self._log_chat_status(AgentState.RESPONDING)
             self.delta_buf += event.text
             while "\n" in self.delta_buf:
                 line, self.delta_buf = self.delta_buf.split("\n", 1)
@@ -323,6 +363,7 @@ class AgentSession:
             self._finalize_thinking()
             self._flush_delta_buf()
             self._set_state(AgentState.RESPONDING, "")
+            self._log_chat_status(AgentState.RESPONDING)
             for line in event.text.splitlines():
                 self._append_row(Text(line, style="#e4e4e7"))
             return
@@ -330,9 +371,12 @@ class AgentSession:
         if isinstance(event, ToolCallEvent):
             self._finalize_thinking()
             self._flush_delta_buf()
+            self._last_chat_phase = AgentState.WRITING
             self._set_state(AgentState.WRITING, event.name)
+            action_label = "Écriture" if event.is_edit else "Exécution"
             row = Text()
-            row.append("  ⚙ ", style="bold #e4e4e7")
+            row.append("  ⚙ ", style="bold #4ade80" if event.is_edit else "bold #e4e4e7")
+            row.append(f"{action_label} · ", style="#71717a")
             row.append(event.name, style="bold #e4e4e7")
             if event.summary:
                 row.append(f"  {event.summary}", style="#71717a")
@@ -390,6 +434,8 @@ class AgentSession:
                     row.append(" · " + " · ".join(parts), style="#71717a")
             self._append_row(row)
             self.thinking_started_at = None
+            self.turn_started_at = None
+            self._last_chat_phase = None
             self._set_state(AgentState.IDLE, "")
             self._emit("git_hint")
             return
@@ -398,8 +444,9 @@ class AgentSession:
             self._finalize_thinking()
             self._flush_delta_buf()
             self.pending_permission = event
+            self._last_chat_phase = AgentState.PERMISSION
             row = Text()
-            row.append("  ⏳ Permission requested: ", style="bold #fbbf24")
+            row.append("  ⏳ En attente d'approbation · ", style="bold #fbbf24")
             row.append(event.tool_name, style="bold #f4f4f5")
             if event.summary:
                 row.append(f" ({event.summary})", style="#71717a")
@@ -413,6 +460,8 @@ class AgentSession:
 
     def _handle_raw_chunk(self, chunk: str) -> None:
         self._set_state(AgentState.RESPONDING, "Stream PTY")
+        if self.turn_started_at is not None:
+            self._log_chat_status(AgentState.RESPONDING)
         self.raw_buf += chunk
         hint_detected = False
 
@@ -454,6 +503,8 @@ class AgentSession:
         except asyncio.CancelledError:
             return
         if not self._closed and self.state == AgentState.RESPONDING:
+            self.turn_started_at = None
+            self._last_chat_phase = None
             self._set_state(AgentState.IDLE, "")
 
     def _handle_exit(self, code: int) -> None:
@@ -469,6 +520,8 @@ class AgentSession:
             f"Agent exited with code {code}. Use :restart or :start to relaunch.",
             error=(code != 0),
         )
+        self.turn_started_at = None
+        self._last_chat_phase = None
         self.state = AgentState.EXITED
         self.state_detail = f"exit {code}"
         self._emit("exit")
