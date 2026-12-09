@@ -1,0 +1,31 @@
+[build-system]
+requires = ["hatchling>=1.24.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "agwrap"
+version = "0.1.0"
+description = "Aesthetic terminal wrapper & diff-first workspace for background CLI coding agents"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "textual>=1.0.0",
+    "rich>=13.7.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23",
+]
+
+[project.scripts]
+agwrap = "agwrap.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/agwrap"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
