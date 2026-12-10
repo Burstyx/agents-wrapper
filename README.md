@@ -44,7 +44,7 @@ agwrap --adapter agy --debug-ndjson /tmp/agwrap-ndjson.log
 ## Points forts
 
 - **Claude Code & Antigravity CLI natifs** : transport NDJSON bidirectionnel (`stream-json`) complet avec permissions, questions interactives (`AskUserQuestion`), sidecars `agy`, interception `/clear`, `/model`, `/mode`, `/resume`, reprise `-c` / `-r`, `--effort`, `--sandbox` et `--debug-ndjson`.
-- **Rendu Markdown & coloration syntaxique** : réponses formatées avec titres, listes et blocs de code colorés dans un thème obsidian sans bleu (`#09090b`).
+- **Rendu Markdown & coloration syntaxique** : réponses formatées avec titres, listes et blocs de code colorés, en héritant directement du fond natif de ton terminal (compatible terminaux transparents).
 - **Prompt productif** : saisie multiligne (`Shift+Enter` / `Ctrl+J`), autocomplétion fuzzy `@fichier` (`Tab`), file d'attente de prompts pendant qu'un agent travaille, et historique persistant sur disque (`↑` / `↓`).
 - **Multi-agentique parallèle (`Ctrl+S`)** : lance plusieurs sessions en parallèle (`Ctrl+N`), suis chaque statut en direct dans la modale (`Ctrl+S`, touches `1-9`, `j/k`, `n`, `x`) ou bascule instantanément via `Alt+1..9`.
 - **Statut clair + atmosphère ASCII discrète** : phases écrites directement dans le chat (`◈ Réflexion en cours…`, `⚙ Écriture`, `≈ Réponse en cours…`, chrono live en bas du fil) + animation ASCII en arrière-plan à transitions fluides.

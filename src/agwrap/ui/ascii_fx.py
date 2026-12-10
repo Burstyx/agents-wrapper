@@ -15,8 +15,6 @@ from textual.widgets import RichLog
 
 from agwrap.session import ACTIVE_STATES, AgentState
 
-_BG_RGB = (9, 9, 11)
-
 _DISSOLVE_DOWNGRADE = {
     "█": "▓",
     "▓": "▒",
@@ -43,27 +41,27 @@ _DISSOLVE_DOWNGRADE = {
     "▪": "·",
 }
 
-# Cached discreet low-contrast styles on #09090b
-_ST_THINK_0 = Style(color="#1f1f24")
-_ST_THINK_1 = Style(color="#2c2c33")
-_ST_THINK_2 = Style(color="#3a3a44")
-_ST_THINK_3 = Style(color="#4e4e5c")
+# Discreet terminal-adaptive dim monochrome styles (legible on any user background)
+_ST_THINK_0 = Style(color="#52525b", dim=True)
+_ST_THINK_1 = Style(color="#71717a", dim=True)
+_ST_THINK_2 = Style(color="#52525b")
+_ST_THINK_3 = Style(color="#71717a")
 
-_ST_RESP_0 = Style(color="#1d1d22")
-_ST_RESP_1 = Style(color="#27272e")
-_ST_RESP_2 = Style(color="#34343d")
-_ST_RESP_3 = Style(color="#474752")
+_ST_RESP_0 = Style(color="#52525b", dim=True)
+_ST_RESP_1 = Style(color="#71717a", dim=True)
+_ST_RESP_2 = Style(color="#52525b")
+_ST_RESP_3 = Style(color="#71717a")
 
-_ST_WRITE_DIM = Style(color="#232329")
-_ST_WRITE_MID = Style(color="#32323a")
-_ST_WRITE_BEAM = Style(color="#2c6646")
-_ST_WRITE_HALO = Style(color="#1f4731")
+_ST_WRITE_DIM = Style(color="#52525b", dim=True)
+_ST_WRITE_MID = Style(color="#71717a", dim=True)
+_ST_WRITE_BEAM = Style(color="#4ade80", dim=True)
+_ST_WRITE_HALO = Style(color="#2c6646", dim=True)
 
-_ST_PERM_0 = Style(color="#2a2a30")
-_ST_PERM_1 = Style(color="#3b2e16")
-_ST_PERM_2 = Style(color="#664c1d")
+_ST_PERM_0 = Style(color="#52525b", dim=True)
+_ST_PERM_1 = Style(color="#664c1d")
+_ST_PERM_2 = Style(color="#fbbf24", dim=True)
 
-_ST_FADE = Style(color="#1a1a1f")
+_ST_FADE = Style(color="#52525b", dim=True)
 
 
 def _smoothstep(t: float) -> float:
@@ -75,14 +73,9 @@ def _smoothstep(t: float) -> float:
 def _dim_style(style: Style | None, level: int) -> Style | None:
     if style is None or level <= 0:
         return None
-    if level >= 10 or style.color is None:
-        return style
-    alpha = level / 10.0
-    triplet = style.color.get_truecolor()
-    r = int(round(_BG_RGB[0] + (triplet.red - _BG_RGB[0]) * alpha))
-    g = int(round(_BG_RGB[1] + (triplet.green - _BG_RGB[1]) * alpha))
-    b = int(round(_BG_RGB[2] + (triplet.blue - _BG_RGB[2]) * alpha))
-    return Style(color=f"#{r:02x}{g:02x}{b:02x}")
+    if level <= 5:
+        return Style(color=style.color, dim=True)
+    return style
 
 
 def _dither_noise(x: int, y: int, tick: float | int) -> float:

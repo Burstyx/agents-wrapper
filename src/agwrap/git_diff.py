@@ -389,7 +389,7 @@ def render_diff_with_hunks(diff_text: str) -> tuple[Text, list[int]]:
         suffix = "\n" if idx < len(lines) - 1 else ""
         if line.startswith("=== ["):
             in_hunk = False
-            rendered.append(line + suffix, style="bold #e4e4e7 on #18181b")
+            rendered.append(line + suffix, style="bold #e4e4e7")
             continue
 
         if line.startswith(("diff --git ", "index ", "new file", "deleted file", "--- ", "+++ ")):
@@ -403,7 +403,7 @@ def render_diff_with_hunks(diff_text: str) -> tuple[Text, list[int]]:
             old_ln = int(match.group(1))
             new_ln = int(match.group(3))
             hunk_lines.append(idx)
-            rendered.append(line + suffix, style="bold #d4d4d8 on #18181b")
+            rendered.append(line + suffix, style="bold #d4d4d8")
             continue
 
         if not in_hunk:

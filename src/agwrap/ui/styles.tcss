@@ -1,26 +1,26 @@
 Screen {
-    background: #09090b;
+    background: ansi_default;
     color: #f4f4f5;
     layout: vertical;
 }
 
 #status-banner {
     height: 1;
-    background: #09090b;
+    background: transparent;
     color: #a1a1aa;
     padding: 0 2;
 }
 
 #workspace {
     height: 1fr;
-    background: #09090b;
+    background: transparent;
     padding: 0 1;
 }
 
 #stream-pane {
     width: 1fr;
     height: 1fr;
-    background: #09090b;
+    background: transparent;
     padding: 0 1;
 }
 
@@ -30,7 +30,7 @@ Screen {
 
 #agent-stream {
     height: 1fr;
-    background: #09090b;
+    background: transparent;
     scrollbar-gutter: stable;
     padding: 0 1;
 }
@@ -39,7 +39,7 @@ Screen {
     height: auto;
     max-height: 8;
     overflow-y: auto;
-    background: #111113;
+    background: transparent;
     color: #a1a1aa;
     border: round #27272a;
     padding: 0 1;
@@ -54,7 +54,7 @@ Screen {
 #live-stream-preview {
     height: auto;
     max-height: 6;
-    background: #111113;
+    background: transparent;
     color: #e4e4e7;
     border-left: outer #71717a;
     padding: 0 1;
@@ -68,7 +68,7 @@ Screen {
 
 #turn-status {
     height: 1;
-    background: #09090b;
+    background: transparent;
     color: #a1a1aa;
     padding: 0 2;
     display: none;
@@ -81,7 +81,7 @@ Screen {
 #diff-pane {
     width: 44%;
     height: 1fr;
-    background: #0d0d0f;
+    background: transparent;
     border: round #27272a;
     margin: 0 0 0 1;
     layout: vertical;
@@ -104,7 +104,7 @@ Screen {
 #file-list {
     height: 26%;
     min-height: 4;
-    background: #111113;
+    background: transparent;
     border-bottom: solid #27272a;
     padding: 0;
 }
@@ -128,28 +128,28 @@ FileChangeItem {
 }
 
 ListView > ListItem.--highlight {
-    background: #1e1e22;
+    background: #27272a;
     color: #fafafa;
 }
 
 #diff-meta {
     height: 1;
     color: #e4e4e7;
-    background: #111113;
+    background: transparent;
     padding: 0 1;
     text-style: bold;
 }
 
 #diff-view {
     height: 1fr;
-    background: #09090b;
+    background: transparent;
     scrollbar-gutter: stable;
     padding: 0 1;
 }
 
 #diff-hints {
     height: 1;
-    background: #111113;
+    background: transparent;
     color: #71717a;
     border-top: solid #27272a;
     padding: 0 1;
@@ -163,7 +163,7 @@ ListView > ListItem.--highlight {
 
 #suggestions {
     height: 1;
-    background: #111113;
+    background: transparent;
     color: #a1a1aa;
     padding: 0 2;
     display: none;
@@ -177,7 +177,7 @@ ListView > ListItem.--highlight {
     height: auto;
     min-height: 3;
     max-height: 8;
-    background: #111113;
+    background: transparent;
     border: round #27272a;
     padding: 0 1;
     align: left middle;
@@ -216,19 +216,19 @@ ListView > ListItem.--highlight {
 }
 
 #command-input .text-area--placeholder {
-    color: #52525b;
+    color: #71717a;
 }
 
 ConfirmRevertModal, PermissionModal, AgentLauncherModal, SessionsModal, AskUserQuestionModal, ToolOutputsModal {
     align: center middle;
-    background: rgba(0, 0, 0, 0.78);
+    background: transparent;
 }
 
 #revert-dialog {
     width: 58;
     height: auto;
     padding: 1 2;
-    background: #111113;
+    background: ansi_default;
     border: round #f87171;
 }
 
@@ -248,7 +248,7 @@ ConfirmRevertModal, PermissionModal, AgentLauncherModal, SessionsModal, AskUserQ
     max-width: 92%;
     height: auto;
     padding: 1 2;
-    background: #111113;
+    background: ansi_default;
     border: round #fbbf24;
 }
 
@@ -264,7 +264,7 @@ ConfirmRevertModal, PermissionModal, AgentLauncherModal, SessionsModal, AskUserQ
 }
 
 #perm-params {
-    background: #09090b;
+    background: transparent;
     color: #e4e4e7;
     border: round #27272a;
     padding: 1;
@@ -278,7 +278,7 @@ ConfirmRevertModal, PermissionModal, AgentLauncherModal, SessionsModal, AskUserQ
     max-width: 92%;
     height: auto;
     padding: 1 2;
-    background: #111113;
+    background: ansi_default;
     border: round #3f3f46;
 }
 
@@ -301,7 +301,7 @@ ConfirmRevertModal, PermissionModal, AgentLauncherModal, SessionsModal, AskUserQ
 #launcher-list, #sessions-modal-list, #question-list {
     height: auto;
     max-height: 12;
-    background: #09090b;
+    background: transparent;
     border: round #27272a;
     margin-bottom: 1;
 }
@@ -321,7 +321,7 @@ LauncherItem, SessionModalItem, _QuestionOptionItem {
 
 #launcher-model, #launcher-resume, #question-custom {
     width: 1fr;
-    background: #09090b;
+    background: transparent;
     color: #f4f4f5;
     border: round #3f3f46;
     padding: 0 1;
@@ -338,7 +338,7 @@ LauncherItem, SessionModalItem, _QuestionOptionItem {
     max-width: 112;
     height: 82%;
     padding: 1 2;
-    background: #111113;
+    background: ansi_default;
     border: round #3f3f46;
 }
 
@@ -355,7 +355,7 @@ LauncherItem, SessionModalItem, _QuestionOptionItem {
 #tools-list {
     height: 32%;
     min-height: 4;
-    background: #09090b;
+    background: transparent;
     border: round #27272a;
     margin-bottom: 1;
 }
@@ -367,7 +367,7 @@ _ToolRecordItem {
 
 #tools-output {
     height: 1fr;
-    background: #09090b;
+    background: transparent;
     border: round #27272a;
     padding: 0 1;
     margin-bottom: 1;
@@ -381,21 +381,22 @@ _ToolRecordItem {
 }
 
 Footer {
-    background: #09090b;
+    background: transparent;
     color: #71717a;
 }
 
 FooterKey {
-    background: #09090b;
+    background: transparent;
     color: #a1a1aa;
 }
 
 FooterKey .footer-key--key {
-    background: #18181b;
+    background: transparent;
+    text-style: bold;
     color: #e4e4e7;
 }
 
 FooterKey .footer-key--description {
-    background: #09090b;
+    background: transparent;
     color: #71717a;
 }

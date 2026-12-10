@@ -1091,6 +1091,8 @@ for line in sys.stdin:
         cmd_input = app.query_one("#command-input", CommandInput)
 
         await _wait_until(lambda: "Session 55555555 ready" in _stream_text(stream), timeout=4.0)
+        assert app.screen.rich_style.bgcolor is not None and app.screen.rich_style.bgcolor.is_default
+        assert stream.rich_style.bgcolor is not None and stream.rich_style.bgcolor.is_default
 
         # Verify smooth fade-in, crossfade, fade-out, and foreground quiet-zone preservation
         stream.clear()

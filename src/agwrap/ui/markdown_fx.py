@@ -46,7 +46,7 @@ class _ObsidianCodeBlock(CodeBlock):
             code,
             self.lexer_name or "text",
             theme="monokai",
-            background_color="#111113",
+            background_color="default",
             word_wrap=True,
             padding=(0, 1),
         )
@@ -54,7 +54,7 @@ class _ObsidianCodeBlock(CodeBlock):
 
 
 class ObsidianMarkdown(Markdown):
-    """Markdown subclass styled cleanly for the #09090b matte-black stream."""
+    """Markdown subclass styled cleanly to inherit the terminal's native background."""
 
     elements = {
         **Markdown.elements,
