@@ -239,7 +239,7 @@ def render_usage_card(
     if session_model:
         t = Text()
         t.append("Model ", style="#71717a")
-        t.append(session_model, style="bold #e4e4e7")
+        t.append(session_model, style="bold #c4b5fd")
         session_bits.append(t)
     if context_pct is not None:
         t = Text()
@@ -268,9 +268,9 @@ def render_usage_card(
 
     return Panel(
         Group(*parts),
-        title=f"[bold #f4f4f5]◈ {title}[/]",
+        title=f"[bold #a78bfa]◈[/] [bold #f4f4f5]{title}[/]",
         title_align="left",
         box=box.ROUNDED,
-        border_style="#3f3f46",
+        border_style="#5b4b8a",
         padding=(0, 1),
     )

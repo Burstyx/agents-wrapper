@@ -1,3 +1,7 @@
+* {
+    scrollbar-size: 1 1;
+}
+
 Screen {
     background: ansi_default;
     color: #f4f4f5;
@@ -56,7 +60,7 @@ Screen {
     max-height: 6;
     background: transparent;
     color: #e4e4e7;
-    border-left: outer #71717a;
+    border-left: outer #8b5cf6;
     padding: 0 1;
     margin: 0 1;
     display: none;
@@ -88,7 +92,7 @@ Screen {
 }
 
 #diff-pane:focus-within {
-    border: round #71717a;
+    border: round #a78bfa;
 }
 
 #diff-pane.hidden {
@@ -128,8 +132,8 @@ FileChangeItem {
 }
 
 ListView > ListItem.--highlight {
-    background: #27272a;
-    color: #fafafa;
+    background: #262038;
+    color: #f5f3ff;
 }
 
 #diff-meta {
@@ -184,13 +188,13 @@ ListView > ListItem.--highlight {
 }
 
 #prompt-row:focus-within {
-    border: round #a1a1aa;
+    border: round #a78bfa;
 }
 
 #prompt-prefix {
     width: 2;
     height: 1;
-    color: #f4f4f5;
+    color: #a78bfa;
     text-style: bold;
 }
 
@@ -212,8 +216,8 @@ ListView > ListItem.--highlight {
 }
 
 #command-input .text-area--selection {
-    background: #27272a;
-    color: #f4f4f5;
+    background: #3b2f63;
+    color: #f5f3ff;
 }
 
 #command-input .text-area--placeholder {
@@ -280,12 +284,12 @@ ConfirmRevertModal, PermissionModal, PermissionModeModal, AgentLauncherModal, Se
     height: auto;
     padding: 1 2;
     background: ansi_default;
-    border: round #3f3f46;
+    border: round #5b4b8a;
 }
 
 #launcher-title, #mode-title, #sessions-title, #question-title {
     text-style: bold;
-    color: #f4f4f5;
+    color: #c4b5fd;
     margin-bottom: 0;
 }
 
@@ -324,7 +328,7 @@ LauncherItem, PermissionModeItem, SessionModalItem, _QuestionOptionItem {
     width: 1fr;
     background: transparent;
     color: #f4f4f5;
-    border: round #3f3f46;
+    border: round #6d28d9;
     padding: 0 1;
     margin-bottom: 1;
     display: none;
@@ -340,12 +344,12 @@ LauncherItem, PermissionModeItem, SessionModalItem, _QuestionOptionItem {
     height: 82%;
     padding: 1 2;
     background: ansi_default;
-    border: round #3f3f46;
+    border: round #5b4b8a;
 }
 
 #tools-title {
     text-style: bold;
-    color: #f4f4f5;
+    color: #c4b5fd;
 }
 
 #tools-subtitle {
@@ -394,7 +398,7 @@ FooterKey {
 FooterKey .footer-key--key {
     background: transparent;
     text-style: bold;
-    color: #e4e4e7;
+    color: #c4b5fd;
 }
 
 FooterKey .footer-key--description {

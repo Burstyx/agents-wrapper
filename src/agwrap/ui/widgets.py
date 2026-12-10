@@ -5,6 +5,9 @@ from __future__ import annotations
 import json
 import time
 
+from rich.color import Color as RichColor
+from rich.segment import Segment, Segments
+from rich.style import Style
 from rich.table import Table
 from rich.text import Text
 from textual import events
@@ -12,6 +15,7 @@ from textual.binding import Binding
 from textual.containers import Vertical
 from textual.message import Message
 from textual.screen import ModalScreen
+from textual.scrollbar import ScrollBarRender
 from textual.timer import Timer
 from textual.widgets import Input, Label, ListItem, ListView, RichLog, Static, TextArea
 
@@ -28,6 +32,54 @@ from agwrap.session import ACTIVE_STATES, AgentSession, AgentState, ToolRecord
 
 _SPINNER_FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
 _WAVE_FRAMES = ("≈", "∼", "~", "≈", "∿", "~")
+
+
+class HairlineScrollBarRender(ScrollBarRender):
+    """Ultra-thin 1-cell hairline scrollbar with transparent track."""
+
+    @classmethod
+    def render_bar(
+        cls,
+        size: int = 25,
+        virtual_size: float = 50,
+        window_size: float = 20,
+        position: float = 0,
+        thickness: int = 1,
+        vertical: bool = True,
+        back_color: RichColor = RichColor.parse("default"),
+        bar_color: RichColor = RichColor.parse("#71717a"),
+    ) -> Segments:
+        size_i = max(0, int(size))
+        if size_i == 0:
+            return Segments([], new_lines=vertical)
+        width_t = max(1, int(thickness)) if vertical else 1
+        blank = " " * width_t
+        track_style = Style(bgcolor=back_color)
+
+        if window_size and virtual_size and window_size < virtual_size:
+            bar_ratio = virtual_size / size_i
+            thumb_len = min(size_i, max(1, int(round(window_size / bar_ratio))))
+            max_pos = max(1.0, float(virtual_size - window_size))
+            ratio = max(0.0, min(1.0, float(position) / max_pos))
+            start_idx = int(round((size_i - thumb_len) * ratio))
+            end_idx = min(size_i, start_idx + thumb_len)
+
+            upper_seg = Segment(blank, Style(bgcolor=back_color, meta={"@mouse.down": "scroll_up"}))
+            lower_seg = Segment(blank, Style(bgcolor=back_color, meta={"@mouse.down": "scroll_down"}))
+            glyph = ("┃" if width_t == 1 else " " * (width_t - 1) + "┃") if vertical else "━"
+            thumb_seg = Segment(
+                glyph,
+                Style(color=bar_color, bgcolor=back_color, meta={"@mouse.down": "grab"}),
+            )
+            segments = [upper_seg] * size_i
+            segments[end_idx:] = [lower_seg] * (size_i - end_idx)
+            segments[start_idx:end_idx] = [thumb_seg] * (end_idx - start_idx)
+        else:
+            segments = [Segment(blank, track_style)] * size_i
+
+        if vertical:
+            return Segments(segments, new_lines=True)
+        return Segments((segments + [Segment.line()]) * max(1, int(thickness)), new_lines=False)
 
 
 class StatusBanner(Static):
@@ -57,7 +109,8 @@ class StatusBanner(Static):
         grid.add_column(justify="right", ratio=1)
 
         left = Text(no_wrap=True)
-        left.append("◈ agwrap", style="bold #f4f4f5")
+        left.append("◈ ", style="bold #a78bfa")
+        left.append("agwrap", style="bold #f4f4f5")
         if session_title:
             left.append(" · ", style="#3f3f46")
             left.append(session_title, style="bold #e4e4e7")
@@ -70,13 +123,13 @@ class StatusBanner(Static):
         if agent_state == AgentState.IDLE:
             left.append("● ready", style="#4ade80")
         elif agent_state == AgentState.THINKING:
-            left.append("◈ thinking", style="bold #f4f4f5")
+            left.append("◈ thinking", style="bold #c4b5fd")
         elif agent_state == AgentState.RESPONDING:
-            left.append("≈ streaming", style="bold #f4f4f5")
+            left.append("≈ streaming", style="bold #a78bfa")
         elif agent_state == AgentState.WRITING:
             left.append("✎ writing", style="bold #4ade80")
         elif agent_state == AgentState.EXECUTING:
-            left.append("› running", style="bold #e4e4e7")
+            left.append("› running", style="bold #c4b5fd")
         elif agent_state == AgentState.PERMISSION:
             left.append("⏳ approval", style="bold #fbbf24")
         elif agent_state == AgentState.EXITED:
@@ -105,13 +158,13 @@ class StatusBanner(Static):
                 right.append(f" ⏳{bg_perm}", style="bold #fbbf24")
             elif bg_busy:
                 glyph = _SPINNER_FRAMES[anim_tick % len(_SPINNER_FRAMES)]
-                right.append(f" {glyph}{bg_busy}", style="#e4e4e7")
+                right.append(f" {glyph}{bg_busy}", style="#a78bfa")
             elif bg_unread:
                 right.append(f" •{bg_unread}", style="#4ade80")
             right.append(" · ", style="#3f3f46")
 
         if queue_len > 0:
-            right.append(f"q:{queue_len}", style="bold #d4d4d8")
+            right.append(f"q:{queue_len}", style="bold #c4b5fd")
             right.append(" · ", style="#3f3f46")
 
         if context_pct is not None:
@@ -163,24 +216,24 @@ class SessionModalItem(ListItem):
     ) -> None:
         txt = Text(no_wrap=True, overflow="ellipsis")
         prefix = "▸ " if is_active else "  "
-        txt.append(prefix, style="bold #fafafa" if is_active else "#52525b")
+        txt.append(prefix, style="bold #a78bfa" if is_active else "#52525b")
         txt.append(f"[{index + 1}] ", style="#71717a")
-        txt.append(session.title, style="bold #fafafa" if is_active else "#d4d4d8")
+        txt.append(session.title, style="bold #f5f3ff" if is_active else "#d4d4d8")
         txt.append(f"  {session.adapter.name}", style="#71717a")
         if session.model:
             txt.append(f"/{session.model}", style="#52525b")
         if session.unread and not is_active:
-            txt.append(" •", style="bold #4ade80")
+            txt.append(" •", style="bold #a78bfa")
         txt.append("\n    ")
 
         st = session.state
         if st == AgentState.THINKING:
             glyph = _SPINNER_FRAMES[anim_tick % len(_SPINNER_FRAMES)]
             detail = session.state_detail or "thinking..."
-            txt.append(f"{glyph} {detail}", style="#f4f4f5")
+            txt.append(f"{glyph} {detail}", style="#c4b5fd")
         elif st == AgentState.RESPONDING:
             glyph = _WAVE_FRAMES[anim_tick % len(_WAVE_FRAMES)]
-            txt.append(f"{glyph} responding...", style="#e4e4e7")
+            txt.append(f"{glyph} responding...", style="#a78bfa")
         elif st == AgentState.WRITING:
             glyph = _SPINNER_FRAMES[anim_tick % len(_SPINNER_FRAMES)]
             detail = session.state_detail or "writing"
@@ -188,7 +241,7 @@ class SessionModalItem(ListItem):
         elif st == AgentState.EXECUTING:
             glyph = _SPINNER_FRAMES[anim_tick % len(_SPINNER_FRAMES)]
             detail = session.state_detail or "running"
-            txt.append(f"{glyph} {detail}", style="#e4e4e7")
+            txt.append(f"{glyph} {detail}", style="#c4b5fd")
         elif st == AgentState.PERMISSION:
             glyph = "⏳" if anim_tick % 2 == 0 else "◈"
             txt.append(f"{glyph} approval needed ({session.state_detail})", style="bold #fbbf24")
@@ -336,7 +389,7 @@ class ThinkingPanel(Static):
             lines = session.thinking_buf.strip().splitlines()
             preview = lines[-4:]
             txt = Text(no_wrap=False)
-            txt.append("◌ Thought (live)...\n", style="bold #d4d4d8")
+            txt.append("◌ Thought (live)...\n", style="bold #c4b5fd")
             txt.append("\n".join(preview), style="italic #a1a1aa")
             self.update(txt)
             self.add_class("visible")
@@ -354,12 +407,12 @@ class ThinkingPanel(Static):
         if not session.thinking_expanded:
             txt.append(
                 f"▸ Thought ({entry.duration_s:.1f}s · {len(lines)} {count_label})  Ctrl+T",
-                style="#a1a1aa",
+                style="dim #71717a",
             )
         else:
             txt.append(
                 f"▾ Thought ({entry.duration_s:.1f}s)  Ctrl+T to collapse\n",
-                style="bold #d4d4d8",
+                style="bold #c4b5fd",
             )
             txt.append(entry.text, style="italic #a1a1aa")
 
@@ -414,7 +467,7 @@ class TurnStatusLine(Static):
         detail = sess.state_detail
         if st == AgentState.THINKING:
             glyph = _SPINNER_FRAMES[self._tick % len(_SPINNER_FRAMES)]
-            txt.append(f"  {glyph} ", style="bold #d4d4d8")
+            txt.append(f"  {glyph} ", style="bold #a78bfa")
             if detail and detail not in ("working...", "reasoning..."):
                 txt.append(f"Réflexion · {detail}", style="#a1a1aa")
             else:
@@ -422,15 +475,15 @@ class TurnStatusLine(Static):
         elif st == AgentState.WRITING:
             glyph = _SPINNER_FRAMES[self._tick % len(_SPINNER_FRAMES)]
             txt.append(f"  {glyph} ", style="bold #4ade80")
-            txt.append(f"Écriture · {detail or 'fichier'}…", style="#e4e4e7")
+            txt.append(f"Écriture · {detail or 'fichier'}…", style="#a1a1aa")
         elif st == AgentState.EXECUTING:
             glyph = _SPINNER_FRAMES[self._tick % len(_SPINNER_FRAMES)]
-            txt.append(f"  {glyph} ", style="bold #e4e4e7")
-            txt.append(f"Commande · {detail or 'outil'}…", style="#e4e4e7")
+            txt.append(f"  {glyph} ", style="bold #a78bfa")
+            txt.append(f"Commande · {detail or 'outil'}…", style="#a1a1aa")
         elif st == AgentState.RESPONDING:
             glyph = _WAVE_FRAMES[self._tick % len(_WAVE_FRAMES)]
-            txt.append(f"  {glyph} ", style="bold #e4e4e7")
-            txt.append("Réponse en cours…", style="#e4e4e7")
+            txt.append(f"  {glyph} ", style="bold #a78bfa")
+            txt.append("Réponse en cours…", style="#a1a1aa")
         elif st == AgentState.PERMISSION:
             txt.append("  ⏳ ", style="bold #fbbf24")
             if detail == "question":
@@ -785,7 +838,7 @@ class PermissionModeItem(ListItem):
         info = get_permission_mode_info(mode_slug)
         txt = Text(no_wrap=True)
         if is_active:
-            txt.append("● ", style="bold #4ade80")
+            txt.append("● ", style="bold #a78bfa")
         else:
             txt.append("○ ", style="#52525b")
         txt.append(f"{idx} ", style="bold #71717a")
@@ -793,7 +846,7 @@ class PermissionModeItem(ListItem):
         txt.append(f"{info.icon} {info.label}", style=label_style)
         txt.append(f" ({info.slug})", style="#71717a")
         if is_active:
-            txt.append("  [ACTIF]", style="bold #4ade80")
+            txt.append("  [ACTIF]", style="bold #a78bfa")
         if info.dangerous:
             txt.append("  ⚠", style="bold #fbbf24")
         txt.append(f"\n    {info.description}", style="#a1a1aa")

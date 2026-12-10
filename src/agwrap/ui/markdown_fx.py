@@ -54,7 +54,7 @@ class _ObsidianCodeBlock(CodeBlock):
         yield syntax
 
 
-_INLINE_CODE_THEME = RichTheme({"markdown.code": "bold #fafafa"})
+_INLINE_CODE_THEME = RichTheme({"markdown.code": "bold #c4b5fd"})
 
 
 class ObsidianMarkdown(Markdown):

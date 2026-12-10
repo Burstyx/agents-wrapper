@@ -11,6 +11,7 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.command import DiscoveryHit, Hit, Hits, Provider
 from textual.containers import Horizontal, Vertical
+from textual.scrollbar import ScrollBar
 from textual.theme import Theme
 from textual.timer import Timer
 from textual.widgets import Footer, ListView, RichLog, Static, TextArea
@@ -36,6 +37,7 @@ from agwrap.ui.widgets import (
     ConfirmRevertModal,
     DiffExplorerPane,
     FileChangeItem,
+    HairlineScrollBarRender,
     PermissionModal,
     PermissionModeModal,
     SessionsModal,
@@ -49,9 +51,9 @@ _AT_TOKEN_RE = re.compile(r"(?:^|\s)@([^\s]*)$")
 
 OBSIDIAN_THEME = Theme(
     name="obsidian",
-    primary="#e4e4e7",
-    secondary="#a1a1aa",
-    accent="#f4f4f5",
+    primary="#a78bfa",
+    secondary="#8b5cf6",
+    accent="#c4b5fd",
     foreground="#f4f4f5",
     background="ansi_default",
     surface="ansi_default",
@@ -70,20 +72,20 @@ OBSIDIAN_THEME = Theme(
         "scrollbar-background-active": "ansi_default",
         "scrollbar-corner-color": "ansi_default",
         "scrollbar": "#3f3f46",
-        "scrollbar-hover": "#52525b",
-        "scrollbar-active": "#71717a",
+        "scrollbar-hover": "#a78bfa",
+        "scrollbar-active": "#c4b5fd",
         "footer-background": "ansi_default",
         "footer-foreground": "#71717a",
         "footer-key-background": "ansi_default",
-        "footer-key-foreground": "#e4e4e7",
+        "footer-key-foreground": "#c4b5fd",
         "footer-description-background": "ansi_default",
         "footer-description-foreground": "#71717a",
         "footer-item-background": "ansi_default",
-        "block-cursor-background": "#27272a",
-        "block-cursor-foreground": "#fafafa",
+        "block-cursor-background": "#262038",
+        "block-cursor-foreground": "#f5f3ff",
         "input-cursor-background": "ansi_default",
         "input-cursor-foreground": "ansi_default",
-        "input-selection-background": "#27272a",
+        "input-selection-background": "#3b2f63",
     },
 )
 
@@ -210,6 +212,7 @@ class AgWrapApp(App[None]):
         open_launcher: bool = False,
     ) -> None:
         super().__init__(ansi_color=True)
+        ScrollBar.renderer = HairlineScrollBarRender
         self.register_theme(OBSIDIAN_THEME)
         self.theme = "obsidian"
 
@@ -678,8 +681,8 @@ class AgWrapApp(App[None]):
         if not streams:
             return
         txt = Text()
-        txt.append("✖ " if error else "◈ ", style="#f87171" if error else "#71717a")
-        txt.append(message, style="#f87171" if error else "#a1a1aa")
+        txt.append("✖ " if error else "◈ ", style="bold #f87171" if error else "dim #52525b")
+        txt.append(message, style="#f87171" if error else "dim #71717a")
         streams.first(RichLog).write(txt)
 
     async def _periodic_git_poll(self) -> None:
@@ -690,6 +693,7 @@ class AgWrapApp(App[None]):
             return
         self._refresh_in_flight = True
         try:
+            prev_had_files = len(self._repo_state.files) > 0
             new_state = await get_repo_state(self.cwd)
             changed = force or (new_state.fingerprint != self._repo_state.fingerprint)
             self._repo_state = new_state
@@ -706,8 +710,16 @@ class AgWrapApp(App[None]):
             else:
                 self._last_diff_fp = ""
                 self._diff_user_dismissed = False
-                if self._diff_open and not self._diff_user_pinned and not self._diff_focused():
+                cleared_after_changes = prev_had_files or from_agent
+                if self._diff_open and (
+                    cleared_after_changes
+                    or (not self._diff_user_pinned and not self._diff_focused())
+                ):
+                    was_focused = self._diff_focused()
+                    self._diff_user_pinned = False
                     self._apply_diff_state(open=False, fullscreen=False)
+                    if was_focused and not self._unmounting:
+                        self.query_one("#command-input", CommandInput).focus()
 
             self._update_banner()
             if changed:

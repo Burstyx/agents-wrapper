@@ -50,16 +50,16 @@ _DISSOLVE_DOWNGRADE = {
     "▪": "·",
 }
 
-# Discreet terminal-adaptive dim monochrome styles (legible on any user background)
-_ST_THINK_0 = Style(color="#52525b", dim=True)
-_ST_THINK_1 = Style(color="#71717a", dim=True)
-_ST_THINK_2 = Style(color="#52525b")
-_ST_THINK_3 = Style(color="#71717a")
+# Discreet terminal-adaptive ambient styles (legible on any user background)
+_ST_THINK_0 = Style(color="#4c3f78", dim=True)
+_ST_THINK_1 = Style(color="#6d56b0", dim=True)
+_ST_THINK_2 = Style(color="#7c3aed", dim=True)
+_ST_THINK_3 = Style(color="#a78bfa", dim=True)
 
 _ST_RESP_0 = Style(color="#52525b", dim=True)
-_ST_RESP_1 = Style(color="#71717a", dim=True)
-_ST_RESP_2 = Style(color="#71717a")
-_ST_RESP_3 = Style(color="#a1a1aa", dim=True)
+_ST_RESP_1 = Style(color="#6d56b0", dim=True)
+_ST_RESP_2 = Style(color="#7c6ca8", dim=True)
+_ST_RESP_3 = Style(color="#a78bfa", dim=True)
 
 _ST_WRITE_DIM = Style(color="#52525b", dim=True)
 _ST_WRITE_MID = Style(color="#2c6646", dim=True)
@@ -67,8 +67,8 @@ _ST_WRITE_BEAM = Style(color="#4ade80", dim=True)
 _ST_WRITE_HALO = Style(color="#4ade80")
 
 _ST_EXEC_0 = Style(color="#52525b", dim=True)
-_ST_EXEC_1 = Style(color="#71717a", dim=True)
-_ST_EXEC_2 = Style(color="#a1a1aa", dim=True)
+_ST_EXEC_1 = Style(color="#7c6ca8", dim=True)
+_ST_EXEC_2 = Style(color="#c4b5fd", dim=True)
 
 _ST_PERM_0 = Style(color="#52525b", dim=True)
 _ST_PERM_1 = Style(color="#664c1d")

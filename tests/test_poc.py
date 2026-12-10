@@ -25,7 +25,7 @@ from agwrap.git_diff import (
 )
 from agwrap.session import AgentState
 from agwrap.transports import build_agy_argv, build_claude_argv
-from agwrap.ui.app import AgWrapApp
+from agwrap.ui.app import AgWrapApp, OBSIDIAN_THEME
 from agwrap.ui.ascii_fx import (
     AtmosphericRichLog,
     render_ascii_cells,
@@ -1185,15 +1185,15 @@ for line in sys.stdin:
         cmd_input = app.query_one("#command-input", CommandInput)
 
         await _wait_until(lambda: "Session 55555555 ready" in _stream_text(stream), timeout=4.0)
+        assert OBSIDIAN_THEME.primary == "#a78bfa"
         assert app.native_ansi_color is True
         assert app.screen.rich_style.bgcolor is not None and app.screen.rich_style.bgcolor.is_default
         assert stream.rich_style.bgcolor is not None and stream.rich_style.bgcolor.is_default
 
-        # Verify actual compositor strips emit native default background everywhere (no #0c0c0c / #000000)
-        for strip in app.screen._compositor.render_strips(app.screen.size):
-            for seg in strip:
-                bg = seg.style.bgcolor if seg.style else None
-                assert bg is None or bg.is_default, f"Unexpected solid background {bg!r} on {seg.text!r}"
+        # Wrapper status/tool messages are visibly greyed out & dimmed
+        note_entry = app.active_session.entries[-1]
+        assert hasattr(note_entry, "spans") and note_entry.spans
+        assert any("dim" in str(sp.style) and "#71717a" in str(sp.style) for sp in note_entry.spans)
 
         md_console = Console(width=80, color_system="truecolor", force_terminal=True)
         md_render = render_assistant_markdown("Use `foo()`\n\n```python\nx = 1\n```")
@@ -1226,6 +1226,22 @@ for line in sys.stdin:
             stream._advance_frame()
         assert stream.intensity == 0.0
         assert stream.is_animating is False
+
+        # Verify hairline 1x1 scrollbar & native default background everywhere on scrollable screen
+        for i in range(40):
+            stream.write(f"Scrollable line {i}")
+        await pilot.pause()
+        assert stream.styles.scrollbar_size_vertical == 1
+        assert stream.vertical_scrollbar.size.width == 1
+        strips = app.screen._compositor.render_strips(app.screen.size)
+        assert any("┃" in seg.text for strip in strips for seg in strip)
+        for strip in strips:
+            for seg in strip:
+                bg = seg.style.bgcolor if seg.style else None
+                assert bg is None or bg.is_default, f"Unexpected solid background {bg!r} on {seg.text!r}"
+        stream.clear()
+        stream.scroll_home(animate=False)
+        await pilot.pause()
 
         # Send prompt -> explicit French in-chat status & TurnStatusLine appear immediately
         cmd_input.focus()
@@ -1366,5 +1382,25 @@ for _ in sys.stdin:
 
         # Pressing Ctrl+D again explicitly closes it
         await pilot.press("ctrl+d")
+        await pilot.pause()
+        assert diff_pane.has_class("hidden")
+
+        # When agent introduces a diff drawer opens; once diffs clear, drawer auto-closes
+        temp_file = repo / "temp.txt"
+        temp_file.write_text("hi\n", encoding="utf-8")
+        await app.refresh_git_state(force=True, from_agent=True)
+        await pilot.pause()
+        assert not diff_pane.has_class("hidden")
+
+        temp_file.unlink()
+        await app.refresh_git_state(force=True, from_agent=True)
+        await pilot.pause()
+        assert diff_pane.has_class("hidden")
+
+        # Even if pinned open while clean, an agent turn finishing with 0 diffs closes it cleanly
+        await pilot.press("ctrl+d")
+        await pilot.pause()
+        assert not diff_pane.has_class("hidden")
+        await app.refresh_git_state(force=True, from_agent=True)
         await pilot.pause()
         assert diff_pane.has_class("hidden")

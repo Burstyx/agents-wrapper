@@ -228,7 +228,7 @@ PERMISSION_MODE_CATALOG: dict[str, PermissionModeInfo] = {
         label="Autonome",
         badge="auto",
         icon="✦",
-        style="#e4e4e7",
+        style="#c4b5fd",
         description="Exécute librement avec les garde-fous automatiques de l'agent",
     ),
     "bypassPermissions": PermissionModeInfo(

@@ -185,14 +185,14 @@ class AgentSession:
             text.append("✖ ", style="bold #f87171")
             text.append(message, style="#f87171")
         else:
-            text.append("◈ ", style="#71717a")
-            text.append(message, style="#a1a1aa")
+            text.append("◈ ", style="dim #52525b")
+            text.append(message, style="dim #71717a")
         self._append_row(text)
 
     def append_user_echo(self, line: str) -> None:
         lines = line.splitlines() or [""]
         text = Text()
-        text.append("❯ ", style="bold #fafafa")
+        text.append("❯ ", style="bold #a78bfa")
         text.append(lines[0], style="bold #f4f4f5")
         for extra in lines[1:]:
             text.append("\n  " + extra, style="#e4e4e7")
@@ -222,11 +222,11 @@ class AgentSession:
         row = Text()
         if state == AgentState.THINKING:
             if detail and detail not in ("working...", "reasoning..."):
-                row.append(f"  ◈ Réflexion · {detail}", style="#71717a")
+                row.append(f"  ◈ Réflexion · {detail}", style="dim #71717a")
             else:
-                row.append("  ◈ Réflexion en cours…", style="#71717a")
+                row.append("  ◈ Réflexion en cours…", style="dim #71717a")
         elif state == AgentState.RESPONDING:
-            row.append("  ≈ Réponse en cours…", style="#71717a")
+            row.append("  ≈ Réponse en cours…", style="dim #71717a")
         else:
             return
         self._append_row(row)
@@ -418,8 +418,8 @@ class AgentSession:
             self.prompt_queue.append(text)
             preview = _first_line_preview(text, limit=70)
             row = Text()
-            row.append(f"  ⏳ En file ({len(self.prompt_queue)}) · ", style="bold #a1a1aa")
-            row.append(preview, style="#71717a")
+            row.append(f"  ⏳ En file ({len(self.prompt_queue)}) · ", style="dim #71717a")
+            row.append(preview, style="dim #52525b")
             self._append_row(row)
             self._emit("state")
             return
@@ -575,11 +575,9 @@ class AgentSession:
                     self.permission_mode = event.value
                     info = get_permission_mode_info(event.value)
                     row = Text()
-                    row.append("  ◈ Mode → ", style="#71717a")
-                    label_style = info.style if info.style.startswith("bold") else f"bold {info.style}"
-                    row.append(f"{info.icon} {info.label}", style=label_style)
-                    row.append(f" ({info.slug})", style="#71717a")
-                    row.append(f" · {info.description}", style="#a1a1aa")
+                    row.append("  ◈ Mode → ", style="dim #52525b")
+                    row.append(f"{info.icon} {info.label}", style="#71717a")
+                    row.append(f" ({info.slug}) · {info.description}", style="dim #52525b")
                     self._append_row(row)
                 else:
                     label = f"{event.subtype} → {event.value}" if event.value else f"{event.subtype} OK"
@@ -653,11 +651,11 @@ class AgentSession:
 
             action_label = "Écriture" if event.is_edit else "Exécution"
             row = Text()
-            row.append("  ⚙ ", style="bold #4ade80" if event.is_edit else "bold #e4e4e7")
-            row.append(f"{action_label} · ", style="#71717a")
-            row.append(event.name, style="bold #e4e4e7")
+            row.append("  ⚙ ", style="dim #71717a")
+            row.append(f"{action_label} · ", style="dim #52525b")
+            row.append(event.name, style="#71717a")
             if event.summary:
-                row.append(f"  {event.summary}", style="#71717a")
+                row.append(f"  {event.summary}", style="dim #52525b")
             self._append_row(row)
             if event.is_edit:
                 self._emit("git_hint")
@@ -699,12 +697,12 @@ class AgentSession:
                 if event.output_preview:
                     row.append(f": {event.output_preview}", style="#f87171")
             else:
-                row.append("  ↳ ", style="#4ade80")
-                row.append(event.name, style="#4ade80")
+                row.append("  ↳ ", style="dim #52525b")
+                row.append(event.name, style="dim #71717a")
                 if event.output_preview:
-                    row.append(f" · {event.output_preview}", style="#52525b")
+                    row.append(f" · {event.output_preview}", style="dim #52525b")
             if has_more:
-                row.append("  · Ctrl+O", style="#3f3f46")
+                row.append("  · Ctrl+O", style="dim #52525b")
             self._append_row(row)
             self._emit("git_hint")
             return
@@ -741,9 +739,9 @@ class AgentSession:
                 if event.error:
                     row.append(f": {event.error}", style="#f87171")
             else:
-                row.append("  ✓ Done", style="#4ade80")
+                row.append("  ✓ Done", style="dim #71717a")
                 if parts:
-                    row.append(" · " + " · ".join(parts), style="#71717a")
+                    row.append(" · " + " · ".join(parts), style="dim #52525b")
             self._append_row(row)
             self.thinking_started_at = None
             self.turn_started_at = None
@@ -762,10 +760,10 @@ class AgentSession:
             self.pending_permission = event
             self._last_chat_phase = AgentState.PERMISSION
             row = Text()
-            row.append("  ⏳ En attente d'approbation · ", style="bold #fbbf24")
-            row.append(event.tool_name, style="bold #f4f4f5")
+            row.append("  ⏳ En attente d'approbation · ", style="dim #fbbf24")
+            row.append(event.tool_name, style="#71717a")
             if event.summary:
-                row.append(f" ({event.summary})", style="#71717a")
+                row.append(f" ({event.summary})", style="dim #71717a")
             self._append_row(row)
             self._set_state(AgentState.PERMISSION, event.tool_name)
             self._emit("permission")
@@ -777,8 +775,8 @@ class AgentSession:
             self.pending_question = event
             self._last_chat_phase = AgentState.PERMISSION
             row = Text()
-            row.append("  ❓ Question de l'agent · ", style="bold #fbbf24")
-            row.append(f"{len(event.questions)} question(s)", style="#e4e4e7")
+            row.append("  ❓ Question de l'agent · ", style="dim #fbbf24")
+            row.append(f"{len(event.questions)} question(s)", style="#71717a")
             self._append_row(row)
             self._set_state(AgentState.PERMISSION, "question")
             self._emit("question")
