@@ -6,6 +6,7 @@ import json
 import time
 from datetime import datetime
 from pathlib import Path
+from typing import Callable
 
 from rich.color import Color as RichColor
 from rich.segment import Segment, Segments
@@ -30,7 +31,14 @@ from agwrap.adapters import (
 from agwrap.events import AskUserQuestionEvent, PermissionRequestEvent
 from agwrap.files import append_prompt_history, load_prompt_history
 from agwrap.git_diff import FileChange, RepoState
-from agwrap.history import SavedConversation, discover_conversations, format_relative_time
+from agwrap.history import (
+    SavedConversation,
+    delete_conversation,
+    discover_conversations,
+    format_relative_time,
+    rename_conversation,
+    set_conversation_done,
+)
 from agwrap.session import ACTIVE_STATES, AgentSession, AgentState, ToolRecord
 from agwrap.ui.screensaver_fx import (
     SCENE_LABELS,
@@ -40,6 +48,30 @@ from agwrap.ui.screensaver_fx import (
 
 _SPINNER_FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
 _WAVE_FRAMES = ("≈", "∼", "~", "≈", "∿", "~")
+
+
+def _format_context_gauge(
+    pct: int,
+    tokens: int | None = None,
+    window: int | None = None,
+) -> tuple[str, str]:
+    """Render a compact 5-cell geometric context window micro-gauge (zero block-fill chars)."""
+    del tokens, window
+    clamped = max(0, min(100, int(pct)))
+    filled = min(5, max(0, int(round(clamped / 20.0))))
+    if clamped > 0 and filled == 0:
+        filled = 1
+    bar = ("▰" * filled) + ("▱" * (5 - filled))
+    if clamped >= 90:
+        style = "bold #f87171"
+    elif clamped >= 75:
+        style = "bold #fbbf24"
+    elif clamped >= 50:
+        style = "#a78bfa"
+    else:
+        style = "#71717a"
+    warn = " ⚠" if clamped >= 85 else ""
+    return f"ctx {bar} {clamped}%{warn}", style
 
 
 class HairlineScrollBarRender(ScrollBarRender):
@@ -110,6 +142,11 @@ class StatusBanner(Static):
         sessions: list[AgentSession] | None = None,
         active_session_id: str | None = None,
         anim_tick: int = 0,
+        *,
+        done: bool = False,
+        worktree_branch: str | None = None,
+        context_tokens: int | None = None,
+        context_window: int | None = None,
     ) -> None:
         del pid, transport_label
         grid = Table.grid(expand=True)
@@ -123,6 +160,11 @@ class StatusBanner(Static):
             left.append(" · ", style="#3f3f46")
             left.append(session_title, style="bold #e4e4e7")
             left.append(f" ({adapter_display})", style="#71717a")
+            if done:
+                left.append(" ✓ done", style="bold #4ade80")
+            if worktree_branch:
+                short_wt = worktree_branch.removeprefix("agwrap/")
+                left.append(f" ⎇ {short_wt}", style="#c4b5fd")
         else:
             left.append(" · ", style="#3f3f46")
             left.append("no active session", style="#71717a")
@@ -176,8 +218,10 @@ class StatusBanner(Static):
             right.append(" · ", style="#3f3f46")
 
         if context_pct is not None:
-            ctx_style = "#f87171" if context_pct >= 90 else ("#fbbf24" if context_pct >= 75 else "#71717a")
-            right.append(f"ctx {context_pct}%", style=ctx_style)
+            gauge_txt, gauge_style = _format_context_gauge(
+                context_pct, context_tokens, context_window
+            )
+            right.append(gauge_txt, style=gauge_style)
             right.append(" · ", style="#3f3f46")
 
         if stats_label:
@@ -230,6 +274,10 @@ class SessionModalItem(ListItem):
         txt.append(f"  {session.adapter.name}", style="#71717a")
         if session.model:
             txt.append(f"/{session.model}", style="#52525b")
+        if session.done:
+            txt.append("  ✓ terminée", style="bold #4ade80")
+        if session.worktree_branch:
+            txt.append(f"  ⎇ {session.worktree_branch}", style="#c4b5fd")
         if session.unread and not is_active:
             txt.append(" •", style="bold #a78bfa")
         txt.append("\n    ")
@@ -260,6 +308,13 @@ class SessionModalItem(ListItem):
         else:
             txt.append("○ stopped", style="#71717a")
 
+        if session.context_pct is not None:
+            gauge_txt, gauge_style = _format_context_gauge(
+                session.context_pct, session.context_tokens, session.context_window
+            )
+            txt.append("  ·  ", style="#3f3f46")
+            txt.append(gauge_txt, style=gauge_style)
+
         if session.stats_label:
             txt.append(f"  ·  {session.stats_label}", style="#52525b")
 
@@ -274,7 +329,8 @@ class SessionsModal(ModalScreen[tuple[str, str | None] | None]):
         Binding("k", "cursor_up", "Up", show=False),
         Binding("n", "new_session", "New", show=False),
         Binding("x", "close_selected", "Close", show=False),
-        Binding("d", "close_selected", "Close", show=False),
+        Binding("r", "start_rename", "Rename", show=False),
+        Binding("m", "toggle_done", "Done", show=False),
         Binding("escape", "cancel", "Back", show=False),
         Binding("1", "jump_slot(0)", "1", show=False),
         Binding("2", "jump_slot(1)", "2", show=False),
@@ -291,10 +347,16 @@ class SessionsModal(ModalScreen[tuple[str, str | None] | None]):
         self,
         sessions: list[AgentSession],
         active_session_id: str | None,
+        *,
+        on_rename: Callable[[str, str], None] | None = None,
+        on_toggle_done: Callable[[str, bool], None] | None = None,
     ) -> None:
         super().__init__()
         self._sessions = list(sessions)
         self._active_id = active_session_id
+        self._on_rename = on_rename
+        self._on_toggle_done = on_toggle_done
+        self._rename_target_id: str | None = None
         self._tick = 0
         self._timer: Timer | None = None
 
@@ -302,16 +364,31 @@ class SessionsModal(ModalScreen[tuple[str, str | None] | None]):
         with Vertical(id="sessions-dialog"):
             yield Static("◈ Sessions", id="sessions-title", markup=False)
             yield Static(
-                f"{len(self._sessions)} active workspace session(s)",
+                self._subtitle_text(),
                 id="sessions-subtitle",
                 markup=False,
             )
             yield ListView(id="sessions-modal-list")
+            yield Input(
+                id="sessions-rename",
+                placeholder="Nouveau nom de session (Entrée valider · Échap annuler)…",
+                compact=True,
+            )
             yield Static(
-                "↑↓/jk select  ·  Enter switch  ·  1-9 jump  ·  n new  ·  x close  ·  Esc back",
+                "↑↓/jk · Entrée ouvrir · r renommer · m terminée · n nouvelle · x fermer · 1-9 · Échap",
                 classes="modal-hints",
                 markup=False,
             )
+
+    def _subtitle_text(self) -> str:
+        done_count = sum(1 for s in self._sessions if s.done)
+        return f"{len(self._sessions)} session(s) active(s) · {done_count} terminée(s)"
+
+    def _refresh_subtitle(self) -> None:
+        self.query_one("#sessions-subtitle", Static).update(self._subtitle_text())
+
+    def _rename_focused(self) -> bool:
+        return self.query_one("#sessions-rename", Input).has_focus
 
     async def on_mount(self) -> None:
         lv = self.query_one("#sessions-modal-list", ListView)
@@ -337,8 +414,7 @@ class SessionsModal(ModalScreen[tuple[str, str | None] | None]):
             self._timer.stop()
             self._timer = None
 
-    def _on_tick(self) -> None:
-        self._tick += 1
+    def _refresh_rows(self) -> None:
         lv = self.query_one("#sessions-modal-list", ListView)
         by_id = {s.id: (i, s) for i, s in enumerate(self._sessions)}
         for child in lv.children:
@@ -351,6 +427,10 @@ class SessionsModal(ModalScreen[tuple[str, str | None] | None]):
                     anim_tick=self._tick,
                 )
 
+    def _on_tick(self) -> None:
+        self._tick += 1
+        self._refresh_rows()
+
     def _selected_session_id(self) -> str | None:
         lv = self.query_one("#sessions-modal-list", ListView)
         item = lv.highlighted_child
@@ -358,29 +438,91 @@ class SessionsModal(ModalScreen[tuple[str, str | None] | None]):
             return item.session_id
         return None
 
+    def _selected_session(self) -> AgentSession | None:
+        sid = self._selected_session_id()
+        if sid is None:
+            return None
+        return next((s for s in self._sessions if s.id == sid), None)
+
     def on_list_view_selected(self, event: ListView.Selected) -> None:
         if isinstance(event.item, SessionModalItem):
             self.dismiss(("switch", event.item.session_id))
 
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id != "sessions-rename":
+            return
+        new_title = event.value.strip()
+        target_id = self._rename_target_id
+        event.input.value = ""
+        event.input.remove_class("visible")
+        self._rename_target_id = None
+        if new_title and target_id is not None:
+            sess = next((s for s in self._sessions if s.id == target_id), None)
+            if sess is not None:
+                sess.rename(new_title)
+                if self._on_rename is not None:
+                    self._on_rename(sess.id, new_title)
+                self._refresh_rows()
+        self.query_one("#sessions-modal-list", ListView).focus()
+
     def action_cursor_down(self) -> None:
-        self.query_one("#sessions-modal-list", ListView).action_cursor_down()
+        if not self._rename_focused():
+            self.query_one("#sessions-modal-list", ListView).action_cursor_down()
 
     def action_cursor_up(self) -> None:
-        self.query_one("#sessions-modal-list", ListView).action_cursor_up()
+        if not self._rename_focused():
+            self.query_one("#sessions-modal-list", ListView).action_cursor_up()
 
     def action_new_session(self) -> None:
-        self.dismiss(("new", None))
+        if not self._rename_focused():
+            self.dismiss(("new", None))
 
     def action_close_selected(self) -> None:
+        if self._rename_focused():
+            return
         sid = self._selected_session_id()
         if sid is not None:
             self.dismiss(("close", sid))
 
+    def action_start_rename(self) -> None:
+        if self._rename_focused():
+            return
+        sess = self._selected_session()
+        if sess is None:
+            return
+        self._rename_target_id = sess.id
+        inp = self.query_one("#sessions-rename", Input)
+        inp.value = sess.title
+        inp.add_class("visible")
+        inp.focus()
+
+    def action_toggle_done(self) -> None:
+        if self._rename_focused():
+            return
+        sess = self._selected_session()
+        if sess is None:
+            return
+        new_done = not sess.done
+        sess.set_done(new_done)
+        if self._on_toggle_done is not None:
+            self._on_toggle_done(sess.id, new_done)
+        self._refresh_rows()
+        self._refresh_subtitle()
+
     def action_jump_slot(self, index: int) -> None:
+        if self._rename_focused():
+            return
         if 0 <= index < len(self._sessions):
             self.dismiss(("switch", self._sessions[index].id))
 
     def action_cancel(self) -> None:
+        inp = self.query_one("#sessions-rename", Input)
+        if inp.has_focus:
+            inp.value = ""
+            inp.remove_class("visible")
+            self._rename_target_id = None
+            self.query_one("#sessions-modal-list", ListView).focus()
+            return
         self.dismiss(None)
 
 
@@ -562,7 +704,11 @@ class DiffExplorerPane(Vertical):
         Binding("l", "focus_diff", "Diff", show=False),
         Binding("tab", "swap_inner_focus", "Pane", show=False),
         Binding("s", "stage_toggle", "Stage/Unstage"),
+        Binding("S", "stage_hunk", "Stage Hunk", show=False),
         Binding("x", "revert_selected", "Revert"),
+        Binding("X", "revert_hunk", "Revert Hunk", show=False),
+        Binding("c", "comment_hunk", "Comment", show=False),
+        Binding("C", "send_comments", "Send Comments", show=False),
         Binding("n", "next_hunk", "Next Hunk"),
         Binding("p", "prev_hunk", "Prev Hunk"),
         Binding("f", "toggle_fullscreen", "Fullscreen"),
@@ -573,7 +719,19 @@ class DiffExplorerPane(Vertical):
     class StageToggleRequested(Message):
         pass
 
+    class HunkStageToggleRequested(Message):
+        pass
+
     class RevertRequested(Message):
+        pass
+
+    class HunkRevertRequested(Message):
+        pass
+
+    class CommentHunkRequested(Message):
+        pass
+
+    class SendCommentsRequested(Message):
         pass
 
     class RefreshRequested(Message):
@@ -624,8 +782,20 @@ class DiffExplorerPane(Vertical):
     def action_stage_toggle(self) -> None:
         self.post_message(self.StageToggleRequested())
 
+    def action_stage_hunk(self) -> None:
+        self.post_message(self.HunkStageToggleRequested())
+
     def action_revert_selected(self) -> None:
         self.post_message(self.RevertRequested())
+
+    def action_revert_hunk(self) -> None:
+        self.post_message(self.HunkRevertRequested())
+
+    def action_comment_hunk(self) -> None:
+        self.post_message(self.CommentHunkRequested())
+
+    def action_send_comments(self) -> None:
+        self.post_message(self.SendCommentsRequested())
 
     def action_refresh_diffs(self) -> None:
         self.post_message(self.RefreshRequested())
@@ -672,6 +842,7 @@ class AgentLauncherModal(ModalScreen[dict | None]):
         Binding("j", "cursor_down", "Down", show=False),
         Binding("k", "cursor_up", "Up", show=False),
         Binding("p", "cycle_mode", "Mode", show=False),
+        Binding("w", "toggle_worktree", "Worktree", show=False),
         Binding("c", "toggle_continue", "Continue", show=False),
         Binding("m", "toggle_model_input", "Model", show=False),
         Binding("r", "toggle_resume_input", "Resume", show=False),
@@ -687,6 +858,7 @@ class AgentLauncherModal(ModalScreen[dict | None]):
         self._selected_adapter: AgentAdapter = self._ordered[0]
         self._mode_idx: int = 0
         self._continue_session: bool = False
+        self._use_worktree: bool = False
 
     def compose(self):
         title = "◈ Select an Agent" if self._initial else "◈ New Parallel Session"
@@ -707,7 +879,7 @@ class AgentLauncherModal(ModalScreen[dict | None]):
                 compact=True,
             )
             yield Static(
-                "↑↓/jk select · Enter launch · p mode · c continue · r resume · m model · Esc cancel",
+                "↑↓/jk select · Enter launch · p mode · w worktree · c continue · r resume · m model · Esc cancel",
                 classes="modal-hints",
                 markup=False,
             )
@@ -736,6 +908,12 @@ class AgentLauncherModal(ModalScreen[dict | None]):
         modes = self._current_modes()
         return modes[self._mode_idx % len(modes)]
 
+    def _input_focused(self) -> bool:
+        return (
+            self.query_one("#launcher-model", Input).has_focus
+            or self.query_one("#launcher-resume", Input).has_focus
+        )
+
     def _refresh_config_line(self) -> None:
         mode = self._current_mode()
         info = get_permission_mode_info(mode)
@@ -747,6 +925,9 @@ class AgentLauncherModal(ModalScreen[dict | None]):
         cfg.append(f"{info.icon} {info.label} ({mode})", style=mode_style)
         cfg.append("   ·   Model: ", style="#71717a")
         cfg.append(model_val, style="bold #e4e4e7")
+        if self._use_worktree:
+            cfg.append("   ·   ", style="#71717a")
+            cfg.append("⎇ worktree isolé", style="bold #c4b5fd")
         if resume_val:
             cfg.append("   ·   Resume: ", style="#71717a")
             cfg.append(resume_val[:12], style="bold #4ade80")
@@ -781,6 +962,7 @@ class AgentLauncherModal(ModalScreen[dict | None]):
                 "permission_mode": mode,
                 "continue_session": self._continue_session and resume_id is None,
                 "resume_id": resume_id,
+                "use_worktree": self._use_worktree,
             }
         )
 
@@ -796,21 +978,36 @@ class AgentLauncherModal(ModalScreen[dict | None]):
             self._emit_choice()
 
     def action_cursor_down(self) -> None:
-        self.query_one("#launcher-list", ListView).action_cursor_down()
+        if not self._input_focused():
+            self.query_one("#launcher-list", ListView).action_cursor_down()
 
     def action_cursor_up(self) -> None:
-        self.query_one("#launcher-list", ListView).action_cursor_up()
+        if not self._input_focused():
+            self.query_one("#launcher-list", ListView).action_cursor_up()
 
     def action_cycle_mode(self) -> None:
+        if self._input_focused():
+            return
         modes = self._current_modes()
         self._mode_idx = (self._mode_idx + 1) % len(modes)
         self._refresh_config_line()
 
+    def action_toggle_worktree(self) -> None:
+        if self._input_focused():
+            return
+        self._use_worktree = not self._use_worktree
+        self._refresh_config_line()
+
     def action_toggle_continue(self) -> None:
+        if self._input_focused():
+            return
         self._continue_session = not self._continue_session
         self._refresh_config_line()
 
     def action_toggle_model_input(self) -> None:
+        resume_inp = self.query_one("#launcher-resume", Input)
+        if resume_inp.has_focus:
+            return
         inp = self.query_one("#launcher-model", Input)
         if inp.has_class("visible") and self.focused is inp:
             inp.remove_class("visible")
@@ -820,6 +1017,9 @@ class AgentLauncherModal(ModalScreen[dict | None]):
             inp.focus()
 
     def action_toggle_resume_input(self) -> None:
+        model_inp = self.query_one("#launcher-model", Input)
+        if model_inp.has_focus:
+            return
         inp = self.query_one("#launcher-resume", Input)
         if inp.has_class("visible") and self.focused is inp:
             inp.remove_class("visible")
@@ -953,15 +1153,19 @@ class ResumeConversationItem(ListItem):
         badge_style = "bold #c4b5fd" if conversation.adapter == "claude" else "bold #a78bfa"
         txt.append(conversation.adapter, style=badge_style)
         txt.append(" · ", style="#3f3f46")
+        if conversation.done:
+            txt.append("✓ ", style="bold #4ade80")
         title_clean = conversation.title.strip() or f"{conversation.adapter} · {conversation.id[:8]}"
         if len(title_clean) > 54:
             title_clean = title_clean[:53].rstrip() + "…"
-        txt.append(title_clean, style="bold #f4f4f5")
+        txt.append(title_clean, style="#a1a1aa" if conversation.done else "bold #f4f4f5")
         age = format_relative_time(conversation.updated_at)
         if age:
             txt.append(f"  {age}", style="#71717a")
 
         meta_parts: list[str] = [conversation.id[:8]]
+        if conversation.done:
+            meta_parts.append("terminée")
         if conversation.git_branch:
             meta_parts.append(f"⎇ {conversation.git_branch}")
         if conversation.turns > 0:
@@ -976,12 +1180,17 @@ class ResumeConversationItem(ListItem):
 
 
 class ResumeConversationModal(ModalScreen[tuple[str, SavedConversation] | None]):
-    """100% keyboard-first modal browser to resume past Claude Code or agy conversations."""
+    """100% keyboard-first modal browser to resume, rename, finish, or delete conversations."""
 
     BINDINGS = [
         Binding("j", "cursor_down", "Down", show=False),
         Binding("k", "cursor_up", "Up", show=False),
         Binding("o", "open_new_session", "New tab", show=False),
+        Binding("e", "start_rename", "Rename", show=False),
+        Binding("m", "toggle_done", "Done", show=False),
+        Binding("h", "toggle_hide_done", "Hide done", show=False),
+        Binding("d", "delete_selected", "Delete", show=False),
+        Binding("delete", "delete_selected", "Delete", show=False),
         Binding("slash", "toggle_filter", "Filter", show=False),
         Binding("f", "cycle_agent_filter", "Agent filter", show=False),
         Binding("a", "toggle_all_workspaces", "All workspaces", show=False),
@@ -1012,6 +1221,9 @@ class ResumeConversationModal(ModalScreen[tuple[str, SavedConversation] | None])
         self._filtered_items: list[SavedConversation] = []
         self._agent_filter: str | None = None
         self._all_workspaces: bool = False
+        self._hide_done: bool = False
+        self._pending_delete_key: tuple[str, str] | None = None
+        self._rename_target: SavedConversation | None = None
         self._loading: bool = True
 
     def compose(self):
@@ -1023,10 +1235,15 @@ class ResumeConversationModal(ModalScreen[tuple[str, SavedConversation] | None])
                 placeholder="Filtrer par titre, ID, branche ou modèle… (Entrée liste · Échap retour)",
                 compact=True,
             )
+            yield Input(
+                id="resume-rename",
+                placeholder="Renommer la conversation (Entrée valider · Échap annuler)…",
+                compact=True,
+            )
             yield ListView(id="resume-list")
             yield RichLog(id="resume-preview", highlight=False, markup=False, wrap=True)
             yield Static(
-                "↑↓/jk naviguer · Entrée reprendre · o nouvel onglet · / filtrer · f agent · a tous dossiers · 1-9 direct · Échap",
+                "↑↓/jk · Entrée reprendre · o onglet · e renommer · m terminée · d supprimer · h masquer ✓ · / filtrer · f agent · a dossiers · Échap",
                 classes="modal-hints",
                 markup=False,
             )
@@ -1037,6 +1254,7 @@ class ResumeConversationModal(ModalScreen[tuple[str, SavedConversation] | None])
 
     async def _load_conversations(self) -> None:
         self._loading = True
+        self._pending_delete_key = None
         self._update_subtitle()
         items = await discover_conversations(
             self._cwd,
@@ -1050,20 +1268,33 @@ class ResumeConversationModal(ModalScreen[tuple[str, SavedConversation] | None])
         await self._rebuild_list()
 
     def _update_subtitle(self) -> None:
+        if self._pending_delete_key is not None:
+            self.query_one("#resume-subtitle", Static).update(
+                "⚠ Appuyer encore sur 'd' pour supprimer définitivement · Échap annuler"
+            )
+            return
         agent_label = self._agent_filter or "Tous"
         scope_label = "tous dossiers" if self._all_workspaces else (self._cwd.name or str(self._cwd))
         if self._loading:
             msg = f"Chargement · Agent: {agent_label} · Dossier: {scope_label}…"
         else:
             count = len(self._filtered_items)
-            msg = f"{count} conversation(s) · Agent: {agent_label} · Dossier: {scope_label}"
+            done_total = sum(1 for c in self._all_items if c.done)
+            hide_note = " · ✓ masquées" if self._hide_done else ""
+            done_note = f" ({done_total} ✓)" if done_total else ""
+            msg = f"{count} conversation(s){done_note} · Agent: {agent_label} · Dossier: {scope_label}{hide_note}"
         self.query_one("#resume-subtitle", Static).update(msg)
 
-    async def _rebuild_list(self) -> None:
+    async def _rebuild_list(
+        self,
+        preserve_key: tuple[str, str] | None = None,
+    ) -> None:
         query = self.query_one("#resume-filter", Input).value.strip().lower()
         lv = self.query_one("#resume-list", ListView)
         filtered: list[SavedConversation] = []
         for conv in self._all_items:
+            if self._hide_done and conv.done:
+                continue
             if self._agent_filter and conv.adapter != self._agent_filter:
                 continue
             if query:
@@ -1083,13 +1314,16 @@ class ResumeConversationModal(ModalScreen[tuple[str, SavedConversation] | None])
             self._render_preview(None, empty_message=msg)
             return
 
+        target_idx = 0
         for idx, conv in enumerate(filtered, start=1):
             await lv.append(
                 ResumeConversationItem(idx, conv, show_workspace=self._all_workspaces)
             )
-        lv.index = 0
-        self._render_preview(filtered[0])
-        if not self.query_one("#resume-filter", Input).has_focus:
+            if preserve_key is not None and (conv.adapter, conv.id) == preserve_key:
+                target_idx = idx - 1
+        lv.index = target_idx
+        self._render_preview(filtered[target_idx])
+        if not self._input_focused():
             lv.focus()
 
     def _render_preview(
@@ -1108,6 +1342,8 @@ class ResumeConversationModal(ModalScreen[tuple[str, SavedConversation] | None])
         header = Text()
         header.append(f"{conv.adapter}", style="bold #c4b5fd")
         header.append(f" · {conv.id}", style="dim #71717a")
+        if conv.done:
+            header.append(" · ✓ terminée", style="bold #4ade80")
         if conv.cwd:
             header.append(f" · {conv.cwd}", style="dim #52525b")
         prev.write(header)
@@ -1133,12 +1369,23 @@ class ResumeConversationModal(ModalScreen[tuple[str, SavedConversation] | None])
             return item.conversation
         return None
 
+    def _input_focused(self) -> bool:
+        return (
+            self.query_one("#resume-filter", Input).has_focus
+            or self.query_one("#resume-rename", Input).has_focus
+        )
+
     def _filter_focused(self) -> bool:
-        return self.query_one("#resume-filter", Input).has_focus
+        return self._input_focused()
 
     def on_list_view_highlighted(self, event: ListView.Highlighted) -> None:
         if isinstance(event.item, ResumeConversationItem):
-            self._render_preview(event.item.conversation)
+            conv = event.item.conversation
+            key = (conv.adapter, conv.id)
+            if self._pending_delete_key is not None and self._pending_delete_key != key:
+                self._pending_delete_key = None
+                self._update_subtitle()
+            self._render_preview(conv)
 
     def on_list_view_selected(self, event: ListView.Selected) -> None:
         if isinstance(event.item, ResumeConversationItem):
@@ -1146,60 +1393,138 @@ class ResumeConversationModal(ModalScreen[tuple[str, SavedConversation] | None])
 
     def on_input_changed(self, event: Input.Changed) -> None:
         if event.input.id == "resume-filter":
+            self._pending_delete_key = None
             self.run_worker(self._rebuild_list(), exclusive=False)
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.id == "resume-filter":
             self.query_one("#resume-list", ListView).focus()
+            return
+        if event.input.id == "resume-rename":
+            new_title = event.value.strip()
+            target = self._rename_target
+            event.input.value = ""
+            event.input.remove_class("visible")
+            self._rename_target = None
+            if target is not None and new_title:
+                if rename_conversation(target.adapter, target.id, new_title):
+                    target.title = new_title
+                self.run_worker(self._rebuild_list((target.adapter, target.id)), exclusive=False)
+            else:
+                self.query_one("#resume-list", ListView).focus()
 
     def action_cursor_down(self) -> None:
-        if not self._filter_focused():
+        if not self._input_focused():
             self.query_one("#resume-list", ListView).action_cursor_down()
 
     def action_cursor_up(self) -> None:
-        if not self._filter_focused():
+        if not self._input_focused():
             self.query_one("#resume-list", ListView).action_cursor_up()
 
     def action_open_new_session(self) -> None:
-        if self._filter_focused():
+        if self._input_focused():
             return
         conv = self._highlighted_conversation()
         if conv is not None:
             self.dismiss(("new", conv))
 
-    def action_toggle_filter(self) -> None:
-        if self._filter_focused():
+    def action_start_rename(self) -> None:
+        if self._input_focused():
             return
+        conv = self._highlighted_conversation()
+        if conv is None:
+            return
+        self._pending_delete_key = None
+        self._rename_target = conv
+        inp = self.query_one("#resume-rename", Input)
+        inp.value = conv.title
+        inp.add_class("visible")
+        inp.focus()
+
+    def action_toggle_done(self) -> None:
+        if self._input_focused():
+            return
+        conv = self._highlighted_conversation()
+        if conv is None:
+            return
+        self._pending_delete_key = None
+        conv.done = not conv.done
+        set_conversation_done(conv.adapter, conv.id, conv.done)
+        self.run_worker(self._rebuild_list((conv.adapter, conv.id)), exclusive=False)
+
+    def action_toggle_hide_done(self) -> None:
+        if self._input_focused():
+            return
+        self._pending_delete_key = None
+        self._hide_done = not self._hide_done
+        self.run_worker(self._rebuild_list(), exclusive=False)
+
+    def action_delete_selected(self) -> None:
+        if self._input_focused():
+            return
+        conv = self._highlighted_conversation()
+        if conv is None:
+            return
+        key = (conv.adapter, conv.id)
+        if self._pending_delete_key != key:
+            self._pending_delete_key = key
+            self._update_subtitle()
+            return
+        self._pending_delete_key = None
+        delete_conversation(conv.adapter, conv.id, self._cwd)
+        self._all_items = [
+            c for c in self._all_items if not (c.adapter == conv.adapter and c.id == conv.id)
+        ]
+        self.run_worker(self._rebuild_list(), exclusive=False)
+
+    def action_toggle_filter(self) -> None:
+        if self._input_focused():
+            return
+        self._pending_delete_key = None
         inp = self.query_one("#resume-filter", Input)
         inp.add_class("visible")
         inp.focus()
 
     def action_cycle_agent_filter(self) -> None:
-        if self._filter_focused():
+        if self._input_focused():
             return
+        self._pending_delete_key = None
         order = (None, "claude", "agy")
         cur_idx = order.index(self._agent_filter) if self._agent_filter in order else 0
         self._agent_filter = order[(cur_idx + 1) % len(order)]
         self.run_worker(self._rebuild_list(), exclusive=False)
 
     def action_toggle_all_workspaces(self) -> None:
-        if self._filter_focused():
+        if self._input_focused():
             return
+        self._pending_delete_key = None
         self._all_workspaces = not self._all_workspaces
         self.run_worker(self._load_conversations(), exclusive=True)
 
     def action_refresh_list(self) -> None:
-        if self._filter_focused():
+        if self._input_focused():
             return
+        self._pending_delete_key = None
         self.run_worker(self._load_conversations(), exclusive=True)
 
     def action_pick_index(self, idx: int) -> None:
-        if self._filter_focused():
+        if self._input_focused():
             return
         if 0 <= idx < len(self._filtered_items):
             self.dismiss(("resume", self._filtered_items[idx]))
 
     def action_cancel_or_unfocus(self) -> None:
+        if self._pending_delete_key is not None:
+            self._pending_delete_key = None
+            self._update_subtitle()
+            return
+        rename_inp = self.query_one("#resume-rename", Input)
+        if rename_inp.has_focus:
+            rename_inp.value = ""
+            rename_inp.remove_class("visible")
+            self._rename_target = None
+            self.query_one("#resume-list", ListView).focus()
+            return
         inp = self.query_one("#resume-filter", Input)
         if inp.has_focus:
             if inp.value:
@@ -1211,7 +1536,7 @@ class ResumeConversationModal(ModalScreen[tuple[str, SavedConversation] | None])
 
 
 class ConfirmRevertModal(ModalScreen[bool]):
-    """Keyboard-only confirmation before reverting or deleting a changed file."""
+    """Keyboard-only confirmation before reverting a hunk/file or deleting an untracked file."""
 
     BINDINGS = [
         Binding("y", "confirm", "Confirm", show=False),
@@ -1220,21 +1545,35 @@ class ConfirmRevertModal(ModalScreen[bool]):
         Binding("escape", "cancel", "Cancel", show=False),
     ]
 
-    def __init__(self, path: str, untracked: bool) -> None:
+    def __init__(
+        self,
+        path: str,
+        untracked: bool = False,
+        *,
+        hunk_header: str | None = None,
+    ) -> None:
         super().__init__()
         self._path = path
         self._untracked = untracked
+        self._hunk_header = hunk_header
 
     def compose(self):
-        action_word = "Delete untracked file" if self._untracked else "Revert changes in"
+        if self._hunk_header:
+            action_word = "Revert hunk in"
+            body = (
+                f"Target: {self._path}\n"
+                f"Hunk: {self._hunk_header}\n"
+                "This will discard edits in this hunk and cannot be undone."
+            )
+        else:
+            action_word = "Delete untracked file" if self._untracked else "Revert changes in"
+            body = (
+                f"Target: {self._path}\n"
+                "This will discard local edits on disk and cannot be undone."
+            )
         with Vertical(id="revert-dialog"):
             yield Static(f"⚠ {action_word}?", id="revert-title", markup=False)
-            yield Static(
-                f"Target: {self._path}\n"
-                "This will discard local edits on disk and cannot be undone.",
-                id="revert-body",
-                markup=False,
-            )
+            yield Static(body, id="revert-body", markup=False)
             yield Static(
                 "y / Enter confirm  ·  n / Esc cancel",
                 classes="modal-hints",
@@ -1246,6 +1585,57 @@ class ConfirmRevertModal(ModalScreen[bool]):
 
     def action_confirm(self) -> None:
         self.dismiss(True)
+
+
+class DiffCommentModal(ModalScreen[tuple[str, str] | None]):
+    """100% keyboard-first modal to annotate a diff hunk for agent review."""
+
+    BINDINGS = [
+        Binding("ctrl+a", "queue_comment", "Queue", show=False, priority=True),
+        Binding("escape", "cancel", "Cancel", show=False),
+    ]
+
+    def __init__(self, path: str, hunk_header: str, preview_lines: list[str]) -> None:
+        super().__init__()
+        self._path = path
+        self._hunk_header = hunk_header
+        self._preview_lines = preview_lines[:6]
+
+    def compose(self):
+        preview = "\n".join([self._hunk_header, *self._preview_lines])
+        with Vertical(id="comment-dialog"):
+            yield Static(
+                f"◈ Commentaire de review · {self._path}",
+                id="comment-title",
+                markup=False,
+            )
+            yield Static(preview, id="comment-preview", markup=False)
+            yield Input(
+                id="comment-input",
+                placeholder="Explique ce qu'il faut changer (Entrée = envoyer · Ctrl+A = ajouter au lot · Échap = annuler)…",
+                compact=True,
+            )
+            yield Static(
+                "Entrée envoyer immédiatement  ·  Ctrl+A ajouter au lot (C pour tout envoyer)  ·  Échap annuler",
+                classes="modal-hints",
+                markup=False,
+            )
+
+    def on_mount(self) -> None:
+        self.query_one("#comment-input", Input).focus()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id == "comment-input":
+            text = event.value.strip()
+            self.dismiss(("send", text) if text else None)
+
+    def action_queue_comment(self) -> None:
+        text = self.query_one("#comment-input", Input).value.strip()
+        if text:
+            self.dismiss(("queue", text))
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
 
 
 class PermissionModal(ModalScreen[tuple[str, bool]]):

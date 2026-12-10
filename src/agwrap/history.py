@@ -40,6 +40,7 @@ class SavedConversation:
     git_branch: str | None = None
     source: str = "agwrap"
     preview: list[PreviewTurn] = field(default_factory=list)
+    done: bool = False
 
 
 def _agwrap_config_dir() -> Path:
@@ -54,6 +55,45 @@ def _agwrap_config_dir() -> Path:
 def conversations_file_path() -> Path:
     """Return path to agwrap's local saved conversations index JSONL file."""
     return _agwrap_config_dir() / "conversations.jsonl"
+
+
+def history_meta_file_path() -> Path:
+    """Return path to persistent per-conversation overrides (titles, done, deleted)."""
+    return _agwrap_config_dir() / "history_meta.json"
+
+
+def _history_key(adapter: str, cid: str) -> str:
+    return f"{(adapter or '').strip()}:{(cid or '').strip()}"
+
+
+def _load_history_meta() -> dict[str, Any]:
+    default: dict[str, Any] = {"titles": {}, "done": {}, "deleted": []}
+    path = history_meta_file_path()
+    if not path.is_file():
+        return default
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return default
+    if not isinstance(raw, dict):
+        return default
+    titles = raw.get("titles")
+    done_map = raw.get("done")
+    deleted = raw.get("deleted")
+    return {
+        "titles": {str(k): str(v) for k, v in titles.items()} if isinstance(titles, dict) else {},
+        "done": {str(k): bool(v) for k, v in done_map.items()} if isinstance(done_map, dict) else {},
+        "deleted": [str(x) for x in deleted if isinstance(x, str)] if isinstance(deleted, list) else [],
+    }
+
+
+def _save_history_meta(meta: dict[str, Any]) -> None:
+    path = history_meta_file_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    except Exception:
+        return
 
 
 def _claude_projects_dir() -> Path:
@@ -171,11 +211,38 @@ def _read_all_snapshots() -> list[SavedConversation]:
                     git_branch=obj.get("git_branch"),
                     source="agwrap",
                     preview=previews[-6:],
+                    done=bool(obj.get("done")),
                 )
             )
     except Exception:
         return []
     return out
+
+
+def _rewrite_snapshots(items: list[SavedConversation]) -> None:
+    path = conversations_file_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    ordered = sorted(items, key=lambda c: c.updated_at, reverse=True)[:200]
+    lines = []
+    for item in ordered:
+        lines.append(
+            json.dumps(
+                {
+                    "id": item.id,
+                    "adapter": item.adapter,
+                    "title": item.title,
+                    "cwd": item.cwd,
+                    "model": item.model,
+                    "updated_at": item.updated_at,
+                    "turns": item.turns,
+                    "git_branch": item.git_branch,
+                    "done": bool(item.done),
+                    "preview": [{"role": p.role, "text": p.text} for p in item.preview],
+                },
+                ensure_ascii=False,
+            )
+        )
+    path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
 
 
 def record_conversation_snapshot(
@@ -188,6 +255,8 @@ def record_conversation_snapshot(
     git_branch: str | None = None,
     preview: list[PreviewTurn] | None = None,
     turns: int | None = None,
+    done: bool | None = None,
+    force_title: bool = False,
 ) -> None:
     """Upsert a conversation summary into agwrap's persistent local JSONL index."""
     cid = (conversation_id or "").strip()
@@ -195,23 +264,41 @@ def record_conversation_snapshot(
     if not cid or not adp:
         return
     try:
-        path = conversations_file_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
         existing = _read_all_snapshots()
         by_key: dict[tuple[str, str], SavedConversation] = {
             (c.adapter, c.id): c for c in existing
         }
         prev = by_key.get((adp, cid))
+        meta = _load_history_meta()
+        meta_key = _history_key(adp, cid)
+        meta_changed = False
+        if meta_key in meta["deleted"]:
+            meta["deleted"] = [x for x in meta["deleted"] if x != meta_key]
+            meta_changed = True
+
         try:
             cwd_str = str(Path(cwd).resolve()) if cwd else ""
         except Exception:
             cwd_str = str(cwd or "")
 
         clean_title = (title or "").strip()
-        if not clean_title and prev is not None:
+        if force_title and clean_title:
+            meta["titles"][meta_key] = clean_title[:90]
+            meta_changed = True
+        elif meta_key in meta["titles"] and meta["titles"][meta_key].strip():
+            clean_title = meta["titles"][meta_key].strip()
+        elif not clean_title and prev is not None:
             clean_title = prev.title
         if not clean_title:
             clean_title = f"{adp} · {cid[:8]}"
+
+        merged_done = (
+            bool(done)
+            if done is not None
+            else (prev.done if prev is not None else bool(meta["done"].get(meta_key, False)))
+        )
+        if meta_changed:
+            _save_history_meta(meta)
 
         merged_preview: list[PreviewTurn] = []
         source_turns = preview if preview is not None else (prev.preview if prev else [])
@@ -235,30 +322,104 @@ def record_conversation_snapshot(
             git_branch=git_branch or (prev.git_branch if prev else None),
             source="agwrap",
             preview=merged_preview,
+            done=merged_done,
         )
-
-        ordered = sorted(by_key.values(), key=lambda c: c.updated_at, reverse=True)[:200]
-        lines = []
-        for item in ordered:
-            lines.append(
-                json.dumps(
-                    {
-                        "id": item.id,
-                        "adapter": item.adapter,
-                        "title": item.title,
-                        "cwd": item.cwd,
-                        "model": item.model,
-                        "updated_at": item.updated_at,
-                        "turns": item.turns,
-                        "git_branch": item.git_branch,
-                        "preview": [{"role": p.role, "text": p.text} for p in item.preview],
-                    },
-                    ensure_ascii=False,
-                )
-            )
-        path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+        _rewrite_snapshots(list(by_key.values()))
     except Exception:
         return
+
+
+def rename_conversation(adapter: str, conversation_id: str, new_title: str) -> bool:
+    """Persist a custom display title for a saved conversation across modals."""
+    adp = (adapter or "").strip()
+    cid = (conversation_id or "").strip()
+    clean_title = _clean_preview_text(new_title, limit=90)
+    if not adp or not cid or not clean_title:
+        return False
+    meta = _load_history_meta()
+    meta["titles"][_history_key(adp, cid)] = clean_title
+    _save_history_meta(meta)
+    try:
+        items = _read_all_snapshots()
+        changed = False
+        for item in items:
+            if item.adapter == adp and item.id == cid:
+                item.title = clean_title
+                changed = True
+        if changed:
+            _rewrite_snapshots(items)
+    except Exception:
+        pass
+    return True
+
+
+def set_conversation_done(adapter: str, conversation_id: str, done: bool) -> bool:
+    """Persist completed/done status for a conversation across agwrap history."""
+    adp = (adapter or "").strip()
+    cid = (conversation_id or "").strip()
+    if not adp or not cid:
+        return False
+    meta = _load_history_meta()
+    key = _history_key(adp, cid)
+    if done:
+        meta["done"][key] = True
+    else:
+        meta["done"][key] = False
+    _save_history_meta(meta)
+    try:
+        items = _read_all_snapshots()
+        changed = False
+        for item in items:
+            if item.adapter == adp and item.id == cid:
+                item.done = bool(done)
+                changed = True
+        if changed:
+            _rewrite_snapshots(items)
+    except Exception:
+        pass
+    return True
+
+
+def delete_conversation(
+    adapter: str,
+    conversation_id: str,
+    cwd: Path | None = None,
+) -> bool:
+    """Delete a conversation from agwrap history, tombstone discovery, and prune native Claude logs."""
+    adp = (adapter or "").strip()
+    cid = (conversation_id or "").strip()
+    if not adp or not cid:
+        return False
+
+    try:
+        items = _read_all_snapshots()
+        kept = [it for it in items if not (it.adapter == adp and it.id == cid)]
+        if len(kept) != len(items) or conversations_file_path().exists():
+            _rewrite_snapshots(kept)
+    except Exception:
+        pass
+
+    meta = _load_history_meta()
+    key = _history_key(adp, cid)
+    if key not in meta["deleted"]:
+        meta["deleted"].append(key)
+    meta["titles"].pop(key, None)
+    meta["done"].pop(key, None)
+    _save_history_meta(meta)
+
+    if adp == "claude":
+        try:
+            projects_dir = _claude_projects_dir()
+            if projects_dir.is_dir():
+                if cwd is not None:
+                    (projects_dir / encode_claude_project_dir(cwd) / f"{cid}.jsonl").unlink(
+                        missing_ok=True
+                    )
+                for jf in projects_dir.glob(f"*/{cid}.jsonl"):
+                    jf.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return True
 
 
 def load_agwrap_conversations(
@@ -701,11 +862,19 @@ async def discover_conversations(
 
     gathered = await asyncio.gather(*tasks, return_exceptions=True)
 
+    meta = _load_history_meta()
+    deleted_keys = set(meta.get("deleted") or ())
+    title_overrides: dict[str, str] = meta.get("titles") or {}
+    done_overrides: dict[str, bool] = meta.get("done") or {}
+
     merged: dict[tuple[str, str], SavedConversation] = {}
     for batch in gathered:
         if isinstance(batch, Exception) or not isinstance(batch, list):
             continue
         for item in batch:
+            meta_key = _history_key(item.adapter, item.id)
+            if meta_key in deleted_keys:
+                continue
             key = (item.adapter, item.id)
             cur = merged.get(key)
             if cur is None:
@@ -720,6 +889,7 @@ async def discover_conversations(
                     git_branch=item.git_branch,
                     source=item.source,
                     preview=list(item.preview),
+                    done=bool(item.done),
                 )
                 continue
 
@@ -733,8 +903,16 @@ async def discover_conversations(
                 cur.git_branch = item.git_branch
             cur.updated_at = max(cur.updated_at, item.updated_at)
             cur.turns = max(cur.turns, item.turns)
+            cur.done = cur.done or bool(item.done)
             if len(item.preview) > len(cur.preview):
                 cur.preview = list(item.preview)
+
+    for cur in merged.values():
+        meta_key = _history_key(cur.adapter, cur.id)
+        if meta_key in title_overrides and str(title_overrides[meta_key]).strip():
+            cur.title = str(title_overrides[meta_key]).strip()
+        if meta_key in done_overrides:
+            cur.done = bool(done_overrides[meta_key])
 
     ordered = sorted(merged.values(), key=lambda c: c.updated_at, reverse=True)
     return ordered[:limit]

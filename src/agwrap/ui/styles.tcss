@@ -224,7 +224,7 @@ ListView > ListItem.--highlight {
     color: #71717a;
 }
 
-ConfirmRevertModal, PermissionModal, PermissionModeModal, ResumeConversationModal, AgentLauncherModal, SessionsModal, AskUserQuestionModal, ToolOutputsModal {
+ConfirmRevertModal, PermissionModal, PermissionModeModal, ResumeConversationModal, AgentLauncherModal, SessionsModal, AskUserQuestionModal, ToolOutputsModal, DiffCommentModal {
     align: center middle;
     background: transparent;
 }
@@ -278,7 +278,7 @@ ConfirmRevertModal, PermissionModal, PermissionModeModal, ResumeConversationModa
     margin-bottom: 1;
 }
 
-#launcher-dialog, #mode-dialog, #sessions-dialog, #question-dialog {
+#launcher-dialog, #mode-dialog, #sessions-dialog, #question-dialog, #comment-dialog {
     width: 74;
     max-width: 92%;
     height: auto;
@@ -296,7 +296,7 @@ ConfirmRevertModal, PermissionModal, PermissionModeModal, ResumeConversationModa
     border: round #5b4b8a;
 }
 
-#launcher-title, #mode-title, #resume-title, #sessions-title, #question-title {
+#launcher-title, #mode-title, #resume-title, #sessions-title, #question-title, #comment-title {
     text-style: bold;
     color: #c4b5fd;
     margin-bottom: 0;
@@ -310,6 +310,16 @@ ConfirmRevertModal, PermissionModal, PermissionModeModal, ResumeConversationModa
 #question-prompt {
     color: #e4e4e7;
     margin: 1 0;
+}
+
+#comment-preview {
+    background: transparent;
+    color: #a1a1aa;
+    border: round #27272a;
+    padding: 0 1;
+    margin: 1 0;
+    max-height: 9;
+    overflow-y: auto;
 }
 
 #launcher-list, #mode-list, #sessions-modal-list, #question-list {
@@ -351,7 +361,7 @@ LauncherItem, PermissionModeItem, ResumeConversationItem, SessionModalItem, _Que
     margin-bottom: 1;
 }
 
-#launcher-model, #launcher-resume, #resume-filter, #question-custom {
+#launcher-model, #launcher-resume, #resume-filter, #resume-rename, #sessions-rename, #question-custom {
     width: 1fr;
     background: transparent;
     color: #f4f4f5;
@@ -361,7 +371,16 @@ LauncherItem, PermissionModeItem, ResumeConversationItem, SessionModalItem, _Que
     display: none;
 }
 
-#launcher-model.visible, #launcher-resume.visible, #resume-filter.visible, #question-custom.visible {
+#comment-input {
+    width: 1fr;
+    background: transparent;
+    color: #f4f4f5;
+    border: round #6d28d9;
+    padding: 0 1;
+    margin-bottom: 1;
+}
+
+#launcher-model.visible, #launcher-resume.visible, #resume-filter.visible, #resume-rename.visible, #sessions-rename.visible, #question-custom.visible {
     display: block;
 }
 

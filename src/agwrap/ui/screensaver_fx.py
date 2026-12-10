@@ -8,12 +8,25 @@ from datetime import datetime
 from rich.style import Style
 from rich.text import Text
 
-SCREENSAVER_SCENES: tuple[str, ...] = ("orbit", "aurora", "constellation", "rain")
+SCREENSAVER_SCENES: tuple[str, ...] = (
+    "orbit",
+    "aurora",
+    "constellation",
+    "rain",
+    "helix",
+    "pulse",
+    "horizon",
+    "vortex",
+)
 SCENE_LABELS: dict[str, str] = {
     "orbit": "Singularity Orbit",
     "aurora": "Violet Aurora",
     "constellation": "Neural Constellation",
     "rain": "Quantum Rain",
+    "helix": "Double Helix",
+    "pulse": "Sonar Pulse",
+    "horizon": "Synth Horizon",
+    "vortex": "Spiral Galaxy",
 }
 
 # Pure foreground styles — zero opaque bgcolor so terminal background shines through
@@ -282,6 +295,192 @@ def _render_rain(
                     _put_cell(grid, w, h, x, y, "·", _ST_V0)
 
 
+def _render_helix(
+    grid: list[list[tuple[str, Style | None]]],
+    w: int,
+    h: int,
+    tick: float,
+) -> None:
+    mid_y = h / 2.0
+    amp = max(2.5, h * 0.30)
+    t = tick * 0.16
+    for x in range(w):
+        phase = x * 0.20 - t
+        s = math.sin(phase)
+        c = math.cos(phase)
+        y_a = int(round(mid_y + s * amp))
+        y_b = int(round(mid_y - s * amp))
+
+        # Connecting base-pair rungs every 4 columns
+        if x % 4 == 0 and y_a != y_b:
+            lo, hi = min(y_a, y_b), max(y_a, y_b)
+            rung_st = _ST_V2 if abs(c) < 0.45 else _ST_V0
+            for y in range(lo + 1, hi):
+                _put_cell(grid, w, h, x, y, "│" if y % 2 == 0 else "┆", rung_st)
+
+        # Strand A (front when c >= 0)
+        if c > 0.55:
+            ch_a, st_a = "◈", _ST_V5
+        elif c > 0.0:
+            ch_a, st_a = "✦", _ST_V4
+        elif c > -0.55:
+            ch_a, st_a = "○", _ST_V2
+        else:
+            ch_a, st_a = "·", _ST_V0
+
+        # Strand B (opposite phase)
+        if -c > 0.55:
+            ch_b, st_b = "◈", _ST_V5
+        elif -c > 0.0:
+            ch_b, st_b = "✦", _ST_V4
+        elif -c > -0.55:
+            ch_b, st_b = "○", _ST_V2
+        else:
+            ch_b, st_b = "·", _ST_V0
+
+        if c >= 0:
+            _put_cell(grid, w, h, x, y_b, ch_b, st_b)
+            _put_cell(grid, w, h, x, y_a, ch_a, st_a)
+        else:
+            _put_cell(grid, w, h, x, y_a, ch_a, st_a)
+            _put_cell(grid, w, h, x, y_b, ch_b, st_b)
+
+
+def _render_pulse(
+    grid: list[list[tuple[str, Style | None]]],
+    w: int,
+    h: int,
+    tick: float,
+) -> None:
+    cx = w / 2.0
+    cy = h / 2.0
+    aspect = 2.1
+    max_r = math.hypot(cx / aspect, cy) + 4.0
+    sweep = (tick * 0.14) % math.tau
+    ring_count = 4
+    t = tick * 0.42
+
+    for y in range(h):
+        dy = y - cy
+        for x in range(w):
+            dx = (x - cx) / aspect
+            dist = math.hypot(dx, dy)
+            if dist < 0.7:
+                _put_cell(grid, w, h, x, y, "◈", _ST_V5)
+                continue
+
+            ang = math.atan2(dy, dx)
+            delta_ang = (ang - sweep) % math.tau
+            in_sweep = delta_ang < 0.24
+
+            best_d = 99.0
+            for k in range(ring_count):
+                r = (t + k * (max_r / ring_count)) % max_r
+                diff = abs(dist - r)
+                if diff < best_d:
+                    best_d = diff
+
+            if best_d < 0.48:
+                if in_sweep:
+                    _put_cell(grid, w, h, x, y, "◈", _ST_V5)
+                else:
+                    _put_cell(grid, w, h, x, y, "◎" if (x + y) % 2 == 0 else "◌", _ST_V4)
+            elif best_d < 1.05:
+                _put_cell(grid, w, h, x, y, "∘" if in_sweep else "·", _ST_V3 if in_sweep else _ST_V1)
+            elif in_sweep and dist < max_r * 0.78 and (x + y) % 2 == 0:
+                _put_cell(grid, w, h, x, y, "·", _ST_V2 if delta_ang < 0.09 else _ST_V0)
+
+
+def _render_horizon(
+    grid: list[list[tuple[str, Style | None]]],
+    w: int,
+    h: int,
+    tick: float,
+) -> None:
+    horizon_y = max(3, int(h * 0.38))
+    # Starry upper sky with twin orbiting moons/nodes
+    for y in range(horizon_y):
+        for x in range(0, w, 3):
+            if _hash01(x, y, 73) > 0.962:
+                tw = math.sin(tick * 0.19 + x * 0.3 + y)
+                if tw > 0.35:
+                    _put_cell(grid, w, h, x, y, "✦" if tw > 0.85 else "·", _ST_V3 if tw > 0.85 else _ST_STAR_DIM)
+
+    cx = w / 2.0
+    # Horizon glow seam
+    for x in range(w):
+        if x % 6 == 0:
+            _put_cell(grid, w, h, x, horizon_y, "✦", _ST_V4)
+        else:
+            _put_cell(grid, w, h, x, horizon_y, "─", _ST_V3)
+
+    # Scrolling perspective wireframe floor
+    scroll = (tick * 0.11) % 1.0
+    span_y = max(2, h - horizon_y - 1)
+    row_phases = [((i + scroll) / 7.0) ** 1.85 for i in range(7)]
+    grid_ys = {
+        horizon_y + 1 + int(round(p * (span_y - 1)))
+        for p in row_phases
+        if horizon_y + 1 + int(round(p * (span_y - 1))) < h
+    }
+
+    for y in range(horizon_y + 1, h):
+        depth = (y - horizon_y) / float(span_y)
+        st = _ST_V4 if depth > 0.72 else (_ST_V3 if depth > 0.42 else (_ST_V2 if depth > 0.2 else _ST_V1))
+        if y in grid_ys:
+            for x in range(w):
+                _put_cell(grid, w, h, x, y, "─", st)
+        # Converging perspective meridians
+        for k in range(-6, 7):
+            mx = int(round(cx + k * (w * 0.045) * (0.18 + depth * 1.85)))
+            if 0 <= mx < w:
+                if k == 0:
+                    ch = "│"
+                elif k < 0:
+                    ch = "/"
+                else:
+                    ch = "\\"
+                _put_cell(grid, w, h, mx, y, "+" if y in grid_ys else ch, _ST_V5 if y in grid_ys and depth > 0.65 else st)
+
+
+def _render_vortex(
+    grid: list[list[tuple[str, Style | None]]],
+    w: int,
+    h: int,
+    tick: float,
+) -> None:
+    cx = w / 2.0
+    cy = h / 2.0
+    aspect = 2.15
+    arms = 3
+    rot = tick * 0.085
+    steps = 76
+    for y in range(h):
+        for x in range(0, w, 4):
+            if _hash01(x, y, 53) > 0.972:
+                _put_cell(grid, w, h, x, y, "⋅", _ST_STAR_DIM)
+
+    max_rad = min(cx / aspect, cy) * 0.95
+    for arm in range(arms):
+        base_ang = (arm / arms) * math.tau + rot
+        for s in range(1, steps):
+            frac = s / float(steps)
+            rad = frac * max_rad
+            ang = base_ang + frac * 3.8
+            px = int(round(cx + math.cos(ang) * rad * aspect))
+            py = int(round(cy + math.sin(ang) * rad))
+            if s < 5:
+                ch, st = "◈", _ST_V5
+            elif frac < 0.35:
+                ch, st = "✦" if s % 2 == 0 else "✧", _ST_V4
+            elif frac < 0.7:
+                ch, st = "∘" if s % 2 == 0 else "·", _ST_V3
+            else:
+                ch, st = "·", _ST_V1 if s % 2 == 0 else _ST_V0
+            _put_cell(grid, w, h, px, py, ch, st)
+    _put_cell(grid, w, h, int(round(cx)), int(round(cy)), "◈", _ST_V5)
+
+
 def _overlay_centered_segments(
     grid: list[list[tuple[str, Style | None]]],
     w: int,
@@ -333,12 +532,21 @@ def render_screensaver_frame(
         _render_constellation(grid, w, h, tick)
     elif chosen == "rain":
         _render_rain(grid, w, h, tick)
+    elif chosen == "helix":
+        _render_helix(grid, w, h, tick)
+    elif chosen == "pulse":
+        _render_pulse(grid, w, h, tick)
+    elif chosen == "horizon":
+        _render_horizon(grid, w, h, tick)
+    elif chosen == "vortex":
+        _render_vortex(grid, w, h, tick)
     else:
         _render_orbit(grid, w, h, tick)
 
     if h >= 8:
         clock = clock_str or datetime.now().strftime("%H:%M")
-        label = SCENE_LABELS.get(chosen, chosen)
+        scene_idx = SCREENSAVER_SCENES.index(chosen) + 1
+        label = f"{SCENE_LABELS.get(chosen, chosen)} ({scene_idx}/{len(SCREENSAVER_SCENES)})"
         _overlay_centered_segments(
             grid,
             w,

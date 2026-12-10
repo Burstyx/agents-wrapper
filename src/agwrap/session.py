@@ -40,6 +40,8 @@ from agwrap.history import (
     PreviewTurn,
     load_conversation_preview,
     record_conversation_snapshot,
+    rename_conversation,
+    set_conversation_done,
 )
 from agwrap.transports import (
     AGY_SIDECAR_COMMANDS,
@@ -115,6 +117,10 @@ class AgentSession:
         sandbox: bool = False,
         debug_log: Path | None = None,
         initial_preview: list[PreviewTurn] | None = None,
+        worktree_path: Path | None = None,
+        worktree_branch: str | None = None,
+        worktree_root: Path | None = None,
+        done: bool = False,
     ) -> None:
         self.id = session_id
         self.title = title
@@ -134,6 +140,12 @@ class AgentSession:
         self._recent_turns: list[PreviewTurn] = list(initial_preview or [])[-6:]
         self._turn_count: int = 0
         self._conv_title: str | None = None
+        self._custom_title: bool = False
+        self.worktree_path: Path | None = Path(worktree_path).resolve() if worktree_path else None
+        self.worktree_branch: str | None = worktree_branch
+        self.worktree_root: Path | None = Path(worktree_root).resolve() if worktree_root else None
+        self.done: bool = bool(done)
+        self.last_turn_duration_s: float = 0.0
 
         self.transport: AgentTransport = create_transport(
             adapter=self.adapter,
@@ -182,6 +194,27 @@ class AgentSession:
     def _emit(self, kind: str) -> None:
         if not self._closed:
             self._on_update(self, kind)
+
+    def rename(self, new_title: str) -> None:
+        clean = " ".join((new_title or "").strip().split())[:90]
+        if not clean:
+            return
+        self.title = clean
+        self._conv_title = clean
+        self._custom_title = True
+        cid = self.transport.session_id or self.resume_id
+        if cid:
+            rename_conversation(self.adapter.name, cid, clean)
+            self._sync_conversation_index(force_title=True)
+        self._emit("state")
+
+    def set_done(self, done: bool) -> None:
+        self.done = bool(done)
+        cid = self.transport.session_id or self.resume_id
+        if cid:
+            set_conversation_done(self.adapter.name, cid, self.done)
+            self._sync_conversation_index()
+        self._emit("state")
 
     def _append_row(self, renderable: RenderableType) -> None:
         self.entries.append(renderable)
@@ -270,20 +303,24 @@ class AgentSession:
             self._recent_turns = self._recent_turns[-6:]
         self._sync_conversation_index()
 
-    def _sync_conversation_index(self) -> None:
-        if self._turn_count <= 0 and not self._recent_turns:
+    def _sync_conversation_index(self, *, force_title: bool = False) -> None:
+        if self._turn_count <= 0 and not self._recent_turns and not self._custom_title:
             return
         cid = self.transport.session_id or self.resume_id
         if not cid:
             return
+        index_cwd = self.worktree_root or self.cwd
         record_conversation_snapshot(
             cid,
             self.adapter.name,
-            self.cwd,
-            title=self._conv_title,
+            index_cwd,
+            title=(self.title if self._custom_title else self._conv_title),
             model=self.model,
+            git_branch=self.worktree_branch,
             preview=self._recent_turns,
             turns=self._turn_count,
+            done=self.done,
+            force_title=force_title,
         )
 
     async def start(self, rows: int = 36, cols: int = 100) -> None:
@@ -521,6 +558,9 @@ class AgentSession:
             except Exception as exc:
                 self.append_note(f"Failed running {head}: {exc}", error=True)
             return
+
+        if self.done:
+            self.set_done(False)
 
         now = time.monotonic()
         self.thinking_buf = ""
@@ -832,10 +872,16 @@ class AgentSession:
                 if parts:
                     row.append(" · " + " · ".join(parts), style="dim #52525b")
             self._append_row(row)
+            self.last_turn_duration_s = (
+                event.duration_s
+                if event.duration_s is not None
+                else max(0.0, time.monotonic() - (self.turn_started_at or time.monotonic()))
+            )
             self.thinking_started_at = None
             self.turn_started_at = None
             self._last_chat_phase = None
             self._set_state(AgentState.IDLE, "")
+            self._emit("turn_done")
             self._emit("git_hint")
 
             if self.prompt_queue and not is_err and self.transport.is_running:

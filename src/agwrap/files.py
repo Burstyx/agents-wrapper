@@ -155,6 +155,7 @@ DEFAULT_SETTINGS: dict[str, object] = {
     "screensaver_enabled": True,
     "screensaver_timeout": 120,
     "screensaver_scene": "orbit",
+    "notifications_enabled": True,
 }
 
 
@@ -183,6 +184,8 @@ def load_settings() -> dict[str, object]:
 
     if isinstance(raw.get("screensaver_enabled"), bool):
         settings["screensaver_enabled"] = raw["screensaver_enabled"]
+    if isinstance(raw.get("notifications_enabled"), bool):
+        settings["notifications_enabled"] = raw["notifications_enabled"]
     timeout_val = raw.get("screensaver_timeout")
     if isinstance(timeout_val, (int, float)) and not isinstance(timeout_val, bool):
         settings["screensaver_timeout"] = max(10, int(timeout_val))
@@ -196,7 +199,7 @@ def save_settings(updates: dict[str, object]) -> dict[str, object]:
     """Persist updated settings keys into settings.json and return the merged dict."""
     merged = load_settings()
     for key, val in updates.items():
-        if key == "screensaver_enabled":
+        if key in ("screensaver_enabled", "notifications_enabled"):
             merged[key] = bool(val)
         elif key == "screensaver_timeout" and isinstance(val, (int, float)):
             merged[key] = max(10, int(val))

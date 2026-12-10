@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -15,7 +16,7 @@ _HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$"
 
 @dataclass(frozen=True)
 class DiffHunk:
-    """Represents a parsed unified diff hunk (structured for future hunk-by-hunk actions)."""
+    """Represents a parsed unified diff hunk with section and file headers."""
 
     header: str
     old_start: int
@@ -23,6 +24,8 @@ class DiffHunk:
     new_start: int
     new_count: int
     lines: list[str] = field(default_factory=list)
+    section: str = "unstaged"
+    file_header: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -57,62 +60,80 @@ class RepoState:
         return sum(f.deletions for f in self.files)
 
 
-def parse_hunks(diff_text: str) -> list[DiffHunk]:
-    """Parse unified diff hunks from diff text."""
+def parse_hunks(diff_text: str, *, default_section: str = "unstaged") -> list[DiffHunk]:
+    """Parse unified diff hunks from diff text, preserving section and file headers."""
     hunks: list[DiffHunk] = []
     current_header: str | None = None
     old_start = old_count = new_start = new_count = 0
     current_lines: list[str] = []
+    current_section = default_section
+    hunk_section = default_section
+    current_file_header: list[str] = []
+    hunk_file_header: tuple[str, ...] = ()
+
+    def _flush() -> None:
+        nonlocal current_header, current_lines
+        if current_header is not None:
+            hunks.append(
+                DiffHunk(
+                    header=current_header,
+                    old_start=old_start,
+                    old_count=old_count,
+                    new_start=new_start,
+                    new_count=new_count,
+                    lines=current_lines,
+                    section=hunk_section,
+                    file_header=hunk_file_header,
+                )
+            )
+            current_header = None
+            current_lines = []
 
     for line in diff_text.splitlines():
+        if line == "=== [UNSTAGED WORKTREE] ===":
+            _flush()
+            current_section = "unstaged"
+            current_file_header = []
+            continue
+        if line == "=== [STAGED INDEX] ===":
+            _flush()
+            current_section = "staged"
+            current_file_header = []
+            continue
+
         match = _HUNK_HEADER_RE.match(line)
         if match:
-            if current_header is not None:
-                hunks.append(
-                    DiffHunk(
-                        header=current_header,
-                        old_start=old_start,
-                        old_count=old_count,
-                        new_start=new_start,
-                        new_count=new_count,
-                        lines=current_lines,
-                    )
-                )
+            _flush()
             current_header = line
             old_start = int(match.group(1))
             old_count = int(match.group(2)) if match.group(2) is not None else 1
             new_start = int(match.group(3))
             new_count = int(match.group(4)) if match.group(4) is not None else 1
             current_lines = []
+            hunk_section = current_section
+            hunk_file_header = tuple(current_file_header)
         elif current_header is not None:
-            if line.startswith(("diff --git ", "--- ", "+++ ", "=== ")):
-                hunks.append(
-                    DiffHunk(
-                        header=current_header,
-                        old_start=old_start,
-                        old_count=old_count,
-                        new_start=new_start,
-                        new_count=new_count,
-                        lines=current_lines,
-                    )
-                )
-                current_header = None
-                current_lines = []
+            if line == "" or line.startswith(("diff --git ", "--- ", "+++ ", "=== ")):
+                _flush()
+                if line.startswith("diff --git "):
+                    current_file_header = []
+                elif line.startswith("--- "):
+                    current_file_header = [line]
+                elif line.startswith("+++ "):
+                    current_file_header.append(line)
             else:
                 current_lines.append(line)
+        else:
+            if line.startswith("diff --git "):
+                current_file_header = []
+            elif line == "new file":
+                current_section = "untracked"
+            elif line.startswith("--- "):
+                current_file_header = [line]
+            elif line.startswith("+++ "):
+                current_file_header.append(line)
 
-    if current_header is not None:
-        hunks.append(
-            DiffHunk(
-                header=current_header,
-                old_start=old_start,
-                old_count=old_count,
-                new_start=new_start,
-                new_count=new_count,
-                lines=current_lines,
-            )
-        )
-
+    _flush()
     return hunks
 
 
@@ -125,6 +146,23 @@ async def _run_git(cwd: Path, *args: str) -> tuple[int, str, str]:
         stderr=asyncio.subprocess.PIPE,
     )
     stdout_b, stderr_b = await proc.communicate()
+    return (
+        proc.returncode or 0,
+        stdout_b.decode("utf-8", errors="replace"),
+        stderr_b.decode("utf-8", errors="replace"),
+    )
+
+
+async def _run_git_stdin(cwd: Path, stdin_text: str, *args: str) -> tuple[int, str, str]:
+    proc = await asyncio.create_subprocess_exec(
+        "git",
+        *args,
+        cwd=cwd,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    stdout_b, stderr_b = await proc.communicate(stdin_text.encode("utf-8"))
     return (
         proc.returncode or 0,
         stdout_b.decode("utf-8", errors="replace"),
@@ -188,6 +226,7 @@ async def get_repo_state(cwd: Path) -> RepoState:
     staged_stats = _parse_numstat(staged_ns)
 
     files: list[FileChange] = []
+    seen_paths: set[str] = set()
     fp_hasher = hashlib.sha1()
     fp_hasher.update(branch.encode("utf-8"))
     fp_hasher.update(status_out.encode("utf-8"))
@@ -202,6 +241,9 @@ async def get_repo_state(cwd: Path) -> RepoState:
         if " -> " in raw_path:
             raw_path = raw_path.split(" -> ", 1)[1]
         rel_path = _unquote_git_path(raw_path)
+        if rel_path in seen_paths:
+            continue
+        seen_paths.add(rel_path)
 
         untracked = x == "?" and y == "?"
         staged = not untracked and x not in (" ", "?")
@@ -280,9 +322,12 @@ async def get_file_diff(cwd: Path, change: FileChange) -> tuple[str, list[DiffHu
         return text, parse_hunks(text)
 
     sections: list[str] = []
+    seen_outputs: set[str] = set()
     if change.unstaged:
         _, out, _ = await _run_git(root, "diff", "--no-color", "--", change.path)
-        if out.strip():
+        stripped_out = out.strip()
+        if stripped_out and stripped_out not in seen_outputs:
+            seen_outputs.add(stripped_out)
             if change.staged:
                 sections.append("=== [UNSTAGED WORKTREE] ===\n" + out.rstrip())
             else:
@@ -290,7 +335,9 @@ async def get_file_diff(cwd: Path, change: FileChange) -> tuple[str, list[DiffHu
 
     if change.staged:
         _, out, _ = await _run_git(root, "diff", "--cached", "--no-color", "--", change.path)
-        if out.strip():
+        stripped_out = out.strip()
+        if stripped_out and stripped_out not in seen_outputs:
+            seen_outputs.add(stripped_out)
             if change.unstaged:
                 sections.append("=== [STAGED INDEX] ===\n" + out.rstrip())
             else:
@@ -300,7 +347,8 @@ async def get_file_diff(cwd: Path, change: FileChange) -> tuple[str, list[DiffHu
         return f"No textual diff available for {change.path}.", []
 
     combined = "\n\n".join(sections)
-    return combined, parse_hunks(combined)
+    default_section = "staged" if (change.staged and not change.unstaged) else "unstaged"
+    return combined, parse_hunks(combined, default_section=default_section)
 
 
 async def _has_head(root: Path) -> bool:
@@ -376,7 +424,179 @@ async def revert_file(cwd: Path, change: FileChange) -> tuple[bool, str]:
     return True, f"Removed newly staged file {change.path}"
 
 
-def render_diff_with_hunks(diff_text: str) -> tuple[Text, list[int]]:
+def build_hunk_patch(hunk: DiffHunk, path: str) -> str:
+    """Build a standalone unified patch string for a single DiffHunk."""
+    if (
+        len(hunk.file_header) >= 2
+        and hunk.file_header[0].startswith("--- ")
+        and hunk.file_header[1].startswith("+++ ")
+    ):
+        header_lines = list(hunk.file_header[:2])
+    else:
+        header_lines = [f"--- a/{path}", f"+++ b/{path}"]
+    body_lines = [ln for ln in hunk.lines if ln != ""]
+    return "\n".join([*header_lines, hunk.header, *body_lines]) + "\n"
+
+
+async def stage_hunk(cwd: Path, change: FileChange, hunk: DiffHunk) -> tuple[bool, str]:
+    """Stage an unstaged hunk or unstage a staged hunk cleanly using git apply --cached."""
+    if change.untracked:
+        return await stage_file(cwd, change.path)
+    root = await _resolve_root(cwd)
+    patch = build_hunk_patch(hunk, change.path)
+    if hunk.section == "staged":
+        rc, _, err = await _run_git_stdin(
+            root, patch, "apply", "--cached", "--reverse", "--recount", "-"
+        )
+        if rc == 0:
+            return True, f"Unstaged hunk in {change.path}"
+        return False, err.strip() or f"Failed to unstage hunk in {change.path}"
+    rc, _, err = await _run_git_stdin(root, patch, "apply", "--cached", "--recount", "-")
+    if rc == 0:
+        return True, f"Staged hunk in {change.path}"
+    return False, err.strip() or f"Failed to stage hunk in {change.path}"
+
+
+async def revert_hunk(cwd: Path, change: FileChange, hunk: DiffHunk) -> tuple[bool, str]:
+    """Revert a single hunk from the worktree (or from index + worktree when staged)."""
+    if change.untracked:
+        return False, "Untracked file: use 'x' to delete the whole file."
+    root = await _resolve_root(cwd)
+    patch = build_hunk_patch(hunk, change.path)
+    if hunk.section == "staged":
+        rc, _, err = await _run_git_stdin(
+            root, patch, "apply", "--cached", "--reverse", "--recount", "-"
+        )
+        if rc != 0:
+            return False, err.strip() or f"Failed to revert staged hunk in {change.path}"
+        wt_rc, _, _ = await _run_git_stdin(root, patch, "apply", "--reverse", "--recount", "-")
+        if wt_rc == 0:
+            return True, f"Reverted staged hunk in {change.path}"
+        return True, f"Unstaged hunk in {change.path} (worktree has overlapping local edits)"
+    rc, _, err = await _run_git_stdin(root, patch, "apply", "--reverse", "--recount", "-")
+    if rc == 0:
+        return True, f"Reverted hunk in {change.path}"
+    return False, err.strip() or f"Failed to revert hunk in {change.path}"
+
+
+def _worktrees_base_dir() -> Path:
+    override = os.environ.get("AGWRAP_CONFIG_DIR")
+    if override:
+        return Path(override).expanduser() / "worktrees"
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(xdg).expanduser() if xdg else (Path.home() / ".config")
+    return base / "agwrap" / "worktrees"
+
+
+async def create_session_worktree(
+    cwd: Path, name_hint: str
+) -> tuple[bool, Path | None, str | None, str]:
+    """Create an isolated Git worktree and agwrap/<slug> branch outside the repo tree."""
+    root = await _resolve_root(cwd)
+    rc, top_out, _ = await _run_git(cwd, "rev-parse", "--show-toplevel")
+    if rc != 0 or not top_out.strip():
+        return False, None, None, "Pas dans un dépôt Git : impossible de créer un worktree."
+    if not await _has_head(root):
+        return False, None, None, "Aucun commit HEAD : faites un premier commit avant d'utiliser un worktree."
+
+    raw_slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", (name_hint or "").strip()).strip("-.").lower()
+    base_slug = (raw_slug or "session")[:32]
+    repo_hash = hashlib.sha1(str(root).encode("utf-8")).hexdigest()[:8]
+    repo_wt_dir = _worktrees_base_dir() / f"{root.name}-{repo_hash}"
+    repo_wt_dir.mkdir(parents=True, exist_ok=True)
+
+    slug = base_slug
+    idx = 1
+    while True:
+        branch = f"agwrap/{slug}"
+        wt_path = repo_wt_dir / slug
+        b_rc, _, _ = await _run_git(root, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}")
+        if b_rc != 0 and not wt_path.exists():
+            break
+        idx += 1
+        slug = f"{base_slug}-{idx}"
+
+    w_rc, _, err = await _run_git(root, "worktree", "add", "-b", branch, str(wt_path), "HEAD")
+    if w_rc != 0:
+        return False, None, None, err.strip() or f"Échec création worktree {branch}"
+    return True, wt_path.resolve(), branch, f"Worktree créé : {branch} ({wt_path})"
+
+
+async def list_repo_worktrees(cwd: Path) -> list[dict[str, str]]:
+    """List Git worktrees attached to this repository."""
+    root = await _resolve_root(cwd)
+    rc, out, _ = await _run_git(root, "worktree", "list", "--porcelain")
+    if rc != 0 or not out.strip():
+        return []
+    entries: list[dict[str, str]] = []
+    cur: dict[str, str] = {}
+    for line in out.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            if cur:
+                entries.append(cur)
+                cur = {}
+            continue
+        if stripped.startswith("worktree "):
+            cur["path"] = stripped[len("worktree ") :].strip()
+        elif stripped.startswith("HEAD "):
+            cur["head"] = stripped[len("HEAD ") :].strip()
+        elif stripped.startswith("branch "):
+            ref = stripped[len("branch ") :].strip()
+            cur["branch"] = ref.removeprefix("refs/heads/")
+        elif stripped == "detached":
+            cur["branch"] = "HEAD (detached)"
+    if cur:
+        entries.append(cur)
+    return entries
+
+
+async def remove_session_worktree(
+    repo_root: Path,
+    wt_path: Path,
+    branch: str | None = None,
+    *,
+    force: bool = False,
+) -> tuple[bool, str]:
+    """Remove an isolated worktree checkout and clean up its agwrap/<slug> branch."""
+    args = ["worktree", "remove"]
+    if force:
+        args.append("--force")
+    args.append(str(wt_path))
+    rc, _, err = await _run_git(repo_root, *args)
+    if rc != 0:
+        return False, err.strip() or f"Failed to remove worktree {wt_path}"
+    await _run_git(repo_root, "worktree", "prune")
+    if branch and branch.startswith("agwrap/"):
+        del_flag = "-D" if force else "-d"
+        await _run_git(repo_root, "branch", del_flag, branch)
+    return True, f"Worktree supprimé ({branch or wt_path.name})"
+
+
+async def merge_worktree_branch(repo_root: Path, branch: str) -> tuple[bool, str]:
+    """Merge a worktree branch into the main repository checkout cleanly."""
+    clean_branch = (branch or "").strip()
+    if not clean_branch:
+        return False, "Aucune branche worktree associée à cette session."
+    state = await get_repo_state(repo_root)
+    if any(not f.untracked for f in state.files):
+        return (
+            False,
+            "Le dépôt principal contient des modifications non commitées : commitez ou stashez avant de merger.",
+        )
+    rc, out, err = await _run_git(repo_root, "merge", "--no-edit", clean_branch)
+    if rc == 0:
+        msg = out.strip().splitlines()[-1] if out.strip() else f"Merged {clean_branch}"
+        return True, f"Merge OK · {msg}"
+    return False, err.strip() or out.strip() or f"Conflit lors du merge de {clean_branch}"
+
+
+def render_diff_with_hunks(
+    diff_text: str,
+    *,
+    active_hunk_idx: int = -1,
+    commented_hunks: set[int] | None = None,
+) -> tuple[Text, list[int]]:
     """Render unified diff with dual old/new line numbers and return hunk line indices."""
     rendered = Text(no_wrap=False)
     hunk_lines: list[int] = []
@@ -387,6 +607,12 @@ def render_diff_with_hunks(diff_text: str) -> tuple[Text, list[int]]:
 
     for idx, line in enumerate(lines):
         suffix = "\n" if idx < len(lines) - 1 else ""
+        if line == "":
+            in_hunk = False
+            if suffix:
+                rendered.append(suffix)
+            continue
+
         if line.startswith("=== ["):
             in_hunk = False
             rendered.append(line + suffix, style="bold #e4e4e7")
@@ -402,8 +628,16 @@ def render_diff_with_hunks(diff_text: str) -> tuple[Text, list[int]]:
             in_hunk = True
             old_ln = int(match.group(1))
             new_ln = int(match.group(3))
+            hunk_ord = len(hunk_lines)
             hunk_lines.append(idx)
-            rendered.append(line + suffix, style="bold #d4d4d8")
+            if hunk_ord == active_hunk_idx:
+                rendered.append("▸ " + line, style="bold #c4b5fd")
+            else:
+                rendered.append(line, style="bold #d4d4d8")
+            if commented_hunks and hunk_ord in commented_hunks:
+                rendered.append("  ◈ review", style="bold #a78bfa")
+            if suffix:
+                rendered.append(suffix)
             continue
 
         if not in_hunk:

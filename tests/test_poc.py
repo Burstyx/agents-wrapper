@@ -11,24 +11,35 @@ from pathlib import Path
 
 import pytest
 from rich.console import Console
-from textual.widgets import Input, ListView, RichLog
+from textual.widgets import Input, ListView, RichLog, Static
 
 from agwrap.adapters import ADAPTERS, detect_installed_adapters, resolve_adapter
 from agwrap.cli import build_parser
 from agwrap.files import fuzzy_match_files, load_prompt_history, load_settings
 from agwrap.git_diff import (
+    create_session_worktree,
     get_file_diff,
     get_repo_state,
+    merge_worktree_branch,
+    parse_hunks,
+    remove_session_worktree,
+    render_diff_with_hunks,
     revert_file,
+    revert_hunk,
     stage_file,
+    stage_hunk,
     unstage_file,
 )
 from agwrap.history import (
     PreviewTurn,
+    delete_conversation,
     discover_conversations,
     encode_claude_project_dir,
     record_conversation_snapshot,
+    rename_conversation,
+    set_conversation_done,
 )
+from agwrap.notify import format_osc_notification, send_terminal_notification
 from agwrap.session import AgentState
 from agwrap.transports import build_agy_argv, build_claude_argv
 from agwrap.ui.app import AgWrapApp, OBSIDIAN_THEME
@@ -46,6 +57,7 @@ from agwrap.ui.widgets import (
     AsciiScreensaverModal,
     AskUserQuestionModal,
     CommandInput,
+    DiffCommentModal,
     DiffExplorerPane,
     FileChangeItem,
     LauncherItem,
@@ -483,7 +495,7 @@ while True:
         assert "Ctrl+O" in text
         assert app.active_session is not None
         assert app.active_session.context_pct == 25
-        assert "ctx 25%" in _banner_text(banner)
+        assert "ctx ▰▱▱▱▱ 25%" in _banner_text(banner)
 
         # Inspect full tool output in ToolOutputsModal via Ctrl+O
         await pilot.press("ctrl+o")
@@ -1644,7 +1656,7 @@ async def test_ascii_screensaver_scenes_toggle_and_idle(
             bg = seg.style.bgcolor if seg.style else None
             assert bg is None or bg.is_default, f"Unexpected solid bg in scene {scene}: {bg!r}"
         frames.append(plain)
-    assert len(set(frames)) == 4
+    assert len(set(frames)) == len(SCREENSAVER_SCENES) == 8
 
     repo = tmp_path / "saver_ws"
     repo.mkdir()
@@ -1849,3 +1861,589 @@ for _ in sys.stdin:
         text = _stream_text(diff_view)
         assert "No modified or untracked files." in text
         assert "diff --git a/a.py b/a.py" not in text
+
+
+async def test_sessions_rename_done_and_history_manage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg_dir = tmp_path / "cfg"
+    claude_cfg = tmp_path / "claude_cfg"
+    monkeypatch.setenv("AGWRAP_CONFIG_DIR", str(cfg_dir))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(claude_cfg))
+
+    repo = tmp_path / "hist_manage_ws"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / "README.md").write_text("# History Manage\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "init")
+
+    native_id = "aaaa1111-2222-3333-4444-555555555555"
+    slug_dir = claude_cfg / "projects" / encode_claude_project_dir(repo)
+    slug_dir.mkdir(parents=True, exist_ok=True)
+    native_jsonl = slug_dir / f"{native_id}.jsonl"
+    native_jsonl.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "user",
+                        "sessionId": native_id,
+                        "cwd": str(repo),
+                        "timestamp": "2026-12-01T10:00:00Z",
+                        "message": {"role": "user", "content": "Native initial task"},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "sessionId": native_id,
+                        "cwd": str(repo),
+                        "timestamp": "2026-12-01T10:01:00Z",
+                        "message": {
+                            "role": "assistant",
+                            "model": "claude-sonnet-5",
+                            "content": [{"type": "text", "text": "Native reply"}],
+                        },
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    fake_claude = tmp_path / "fake_hist_claude.py"
+    fake_claude.write_text(
+        '''
+import json
+import sys
+
+sys.stdout.write(json.dumps({
+    "type": "system",
+    "subtype": "init",
+    "session_id": "99999999-1111-2222-3333-444444444444",
+    "model": "claude-sonnet-5",
+    "permissionMode": "default",
+}) + "\\n")
+sys.stdout.flush()
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    if msg.get("type") == "user":
+        sys.stdout.write(json.dumps({
+            "type": "assistant",
+            "message": {"id": "m1", "role": "assistant", "content": [{"type": "text", "text": "OK"}]},
+        }) + "\\n")
+        sys.stdout.write(json.dumps({
+            "type": "result",
+            "subtype": "success",
+            "is_error": False,
+            "duration_ms": 50,
+            "num_turns": 1,
+            "result": "OK",
+        }) + "\\n")
+        sys.stdout.flush()
+''',
+        encoding="utf-8",
+    )
+
+    app = AgWrapApp(
+        adapter=ADAPTERS["claude"],
+        cmd=[sys.executable, str(fake_claude)],
+        cwd=repo,
+        screensaver_enabled=False,
+    )
+
+    async with app.run_test(size=(128, 38)) as pilot:
+        stream = app.query_one("#agent-stream", AtmosphericRichLog)
+        banner = app.query_one("#status-banner", StatusBanner)
+        cmd_input = app.query_one("#command-input", CommandInput)
+        await _wait_until(lambda: "Session 99999999 ready" in _stream_text(stream), timeout=4.0)
+
+        sess = app.active_session
+        assert sess is not None
+
+        # Open SessionsModal -> rename with 'r' (ensure typing 'x' does not close session) & mark done with 'm'
+        await pilot.press("ctrl+s")
+        await _wait_until(lambda: isinstance(app.screen, SessionsModal), timeout=4.0)
+        assert len(app.screen.query("Button")) == 0
+
+        await pilot.press("r")
+        await pilot.pause()
+        rename_inp = app.screen.query_one("#sessions-rename", Input)
+        assert rename_inp.has_class("visible") and rename_inp.has_focus
+
+        await pilot.press("x")
+        assert isinstance(app.screen, SessionsModal)
+        rename_inp.value = "AuthFix"
+        await pilot.press("enter")
+        await _wait_until(lambda: sess.title == "AuthFix", timeout=4.0)
+        assert "AuthFix" in _banner_text(banner)
+
+        await pilot.press("m")
+        await _wait_until(lambda: sess.done is True, timeout=4.0)
+        assert "✓ done" in _banner_text(banner)
+
+        await pilot.press("escape")
+        await _wait_until(lambda: not isinstance(app.screen, SessionsModal), timeout=4.0)
+
+        # Wrapper commands :done and :rename
+        cmd_input.focus()
+        cmd_input.value = ":done"
+        await pilot.press("enter")
+        await _wait_until(lambda: sess.done is False, timeout=4.0)
+
+        cmd_input.value = ":rename SprintTwo"
+        await pilot.press("enter")
+        await _wait_until(lambda: sess.title == "SprintTwo", timeout=4.0)
+
+        # Verify persisted into discover_conversations
+        convs = await discover_conversations(repo)
+        assert any(c.id.startswith("99999999") and c.title == "SprintTwo" for c in convs)
+        assert any(c.id == native_id for c in convs)
+
+        # Manage history in ResumeConversationModal: rename ('e'), done ('m'), hide ('h'), two-step delete ('d','d')
+        await pilot.press("ctrl+r")
+        await _wait_until(lambda: isinstance(app.screen, ResumeConversationModal), timeout=4.0)
+        resume_list = app.screen.query_one("#resume-list", ListView)
+        await _wait_until(lambda: len(list(resume_list.children)) == 2, timeout=4.0)
+
+        # Move selection to native conversation
+        if app.screen._highlighted_conversation().id != native_id:
+            await pilot.press("down")
+            await _wait_until(
+                lambda: app.screen._highlighted_conversation() is not None
+                and app.screen._highlighted_conversation().id == native_id,
+                timeout=4.0,
+            )
+
+        await pilot.press("e")
+        await pilot.pause()
+        res_rename = app.screen.query_one("#resume-rename", Input)
+        assert res_rename.has_class("visible") and res_rename.has_focus
+        await pilot.press("d")  # Must NOT arm delete while rename input has focus
+        assert app.screen._pending_delete_key is None
+        res_rename.value = "NativeRenamed"
+        await pilot.press("enter")
+        await _wait_until(
+            lambda: any(c.id == native_id and c.title == "NativeRenamed" for c in app.screen._all_items),
+            timeout=4.0,
+        )
+
+        # Toggle done with 'm' and filter hidden with 'h'
+        await pilot.press("m")
+        await _wait_until(
+            lambda: any(c.id == native_id and c.done for c in app.screen._all_items),
+            timeout=4.0,
+        )
+        await pilot.press("h")
+        await _wait_until(lambda: len(list(resume_list.children)) == 1, timeout=4.0)
+        await pilot.press("h")
+        await _wait_until(lambda: len(list(resume_list.children)) == 2, timeout=4.0)
+
+        # Ensure native_id highlighted before deleting
+        if app.screen._highlighted_conversation().id != native_id:
+            await pilot.press("down")
+            await _wait_until(
+                lambda: app.screen._highlighted_conversation() is not None
+                and app.screen._highlighted_conversation().id == native_id,
+                timeout=4.0,
+            )
+
+        # Two-step delete: first press arms confirmation, second deletes disk + index
+        await pilot.press("d")
+        await pilot.pause()
+        assert "Appuyer encore" in str(app.screen.query_one("#resume-subtitle").render())
+        assert native_jsonl.exists()
+
+        await pilot.press("d")
+        await _wait_until(lambda: not native_jsonl.exists(), timeout=4.0)
+        await _wait_until(lambda: len(list(resume_list.children)) == 1, timeout=4.0)
+        after_convs = await discover_conversations(repo)
+        assert not any(c.id == native_id for c in after_convs)
+
+
+async def test_git_worktree_session_isolation_and_merge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg_dir = tmp_path / "cfg"
+    monkeypatch.setenv("AGWRAP_CONFIG_DIR", str(cfg_dir))
+
+    repo = tmp_path / "wt_ws"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / "README.md").write_text("# Worktree Demo\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "init")
+
+    fake_claude = tmp_path / "fake_wt_claude.py"
+    fake_claude.write_text(
+        '''
+import json
+import sys
+
+sys.stdout.write(json.dumps({
+    "type": "system",
+    "subtype": "init",
+    "session_id": "bbbb1111-2222-3333-4444-555555555555",
+    "model": "claude-sonnet-5",
+    "permissionMode": "default",
+}) + "\\n")
+sys.stdout.flush()
+for _ in sys.stdin:
+    pass
+''',
+        encoding="utf-8",
+    )
+
+    app = AgWrapApp(
+        adapter=ADAPTERS["claude"],
+        cmd=[sys.executable, str(fake_claude)],
+        cwd=repo,
+        screensaver_enabled=False,
+    )
+
+    async with app.run_test(size=(128, 38)) as pilot:
+        stream = app.query_one("#agent-stream", AtmosphericRichLog)
+        file_list = app.query_one("#file-list", ListView)
+        diff_view = app.query_one("#diff-view", RichLog)
+        cmd_input = app.query_one("#command-input", CommandInput)
+        await _wait_until(lambda: "Session bbbb1111 ready" in _stream_text(stream), timeout=4.0)
+        s_main = app.active_session
+        assert s_main is not None
+
+        # Verify 'w' worktree toggle in AgentLauncherModal
+        await pilot.press("ctrl+n")
+        await _wait_until(lambda: isinstance(app.screen, AgentLauncherModal), timeout=4.0)
+        await pilot.press("w")
+        await pilot.pause()
+        assert "worktree isolé" in str(app.screen.query_one("#launcher-config-line").render())
+        await pilot.press("escape")
+        await _wait_until(lambda: not isinstance(app.screen, AgentLauncherModal), timeout=4.0)
+
+        # Spawn isolated worktree session
+        s_wt = await app.create_session(
+            adapter=ADAPTERS["claude"],
+            cmd=[sys.executable, str(fake_claude)],
+            title="wt-feat",
+            use_worktree=True,
+        )
+        await _wait_until(lambda: s_wt.transport.is_running, timeout=4.0)
+        assert s_wt.worktree_path is not None
+        assert s_wt.worktree_path != repo
+        assert s_wt.worktree_branch is not None and s_wt.worktree_branch.startswith("agwrap/")
+        wt_path = s_wt.worktree_path
+
+        # Editing in worktree keeps main repo 100% clean while diff scopes to active worktree session
+        (wt_path / "feature.py").write_text("VALUE = 42\n", encoding="utf-8")
+        await app.refresh_git_state(force=True)
+        await pilot.pause(0.2)
+        assert len((await get_repo_state(repo)).files) == 0
+        assert any(isinstance(i, FileChangeItem) and i.change.path == "feature.py" for i in file_list.children)
+        assert "VALUE = 42" in _stream_text(diff_view)
+
+        # Switching back to main session clears diff drawer to main repo state
+        await app.switch_session(s_main.id)
+        await pilot.pause(0.2)
+        assert len(list(file_list.children)) == 0
+
+        # Switching back to worktree session restores worktree diff
+        await app.switch_session(s_wt.id)
+        await pilot.pause(0.2)
+        assert any(isinstance(i, FileChangeItem) and i.change.path == "feature.py" for i in file_list.children)
+
+        # Commit in worktree and merge cleanly via :worktree merge
+        _git(wt_path, "add", "feature.py")
+        _git(wt_path, "commit", "-m", "feat: add feature")
+        await app.refresh_git_state(force=True)
+        cmd_input.focus()
+        cmd_input.value = ":worktree merge"
+        await pilot.press("enter")
+        await _wait_until(lambda: (repo / "feature.py").exists(), timeout=4.0)
+        assert "VALUE = 42" in (repo / "feature.py").read_text(encoding="utf-8")
+
+        # Closing clean worktree session automatically cleans up its worktree checkout
+        await app._close_session_by_id(s_wt.id)
+        await pilot.pause()
+        assert not wt_path.exists()
+
+
+async def test_diff_hunk_stage_revert_and_inline_review_comments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg_dir = tmp_path / "cfg"
+    monkeypatch.setenv("AGWRAP_CONFIG_DIR", str(cfg_dir))
+
+    repo = tmp_path / "hunk_ws"
+    repo.mkdir()
+    _init_git_repo(repo)
+    orig_lines = [f"line {i}" for i in range(1, 25)]
+    demo = repo / "hunk_demo.py"
+    demo.write_text("\n".join(orig_lines) + "\n", encoding="utf-8")
+    _git(repo, "add", "hunk_demo.py")
+    _git(repo, "commit", "-m", "init")
+
+    # Verify blank separator lines do not render fake line-number gutters
+    sep_diff = (
+        "=== [UNSTAGED WORKTREE] ===\n"
+        "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n\n"
+        "=== [STAGED INDEX] ===\n"
+        "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+c"
+    )
+    sep_rendered, sep_hunks = render_diff_with_hunks(sep_diff, active_hunk_idx=0, commented_hunks={1})
+    assert len(sep_hunks) == 2
+    assert "◈ review" in sep_rendered.plain
+    assert "▸ @@" in sep_rendered.plain
+    for rline in sep_rendered.plain.splitlines():
+        if rline == "":
+            assert "│" not in rline
+
+    # Create 2 separated hunks in hunk_demo.py and test stage_hunk / revert_hunk / staged-only unstage
+    mod_lines = list(orig_lines)
+    mod_lines[1] = "line 2 edited"
+    mod_lines[21] = "line 22 edited"
+    demo.write_text("\n".join(mod_lines) + "\n", encoding="utf-8")
+
+    st1 = await get_repo_state(repo)
+    ch1 = st1.files[0]
+    _, hunks1 = await get_file_diff(repo, ch1)
+    assert len(hunks1) == 2
+
+    ok_stage, _ = await stage_hunk(repo, ch1, hunks1[0])
+    assert ok_stage
+    st2 = await get_repo_state(repo)
+    ch2 = st2.files[0]
+    assert ch2.staged and ch2.unstaged
+
+    _, hunks2 = await get_file_diff(repo, ch2)
+    unstaged_hunk = next(h for h in hunks2 if h.section == "unstaged")
+    ok_rev, _ = await revert_hunk(repo, ch2, unstaged_hunk)
+    assert ok_rev
+    after_rev_text = demo.read_text(encoding="utf-8")
+    assert "line 2 edited" in after_rev_text
+    assert "line 22 edited" not in after_rev_text
+
+    # Staged-only file unstage via stage_hunk
+    st3 = await get_repo_state(repo)
+    ch3 = st3.files[0]
+    assert ch3.staged and not ch3.unstaged
+    _, hunks3 = await get_file_diff(repo, ch3)
+    assert len(hunks3) == 1 and hunks3[0].section == "staged"
+    ok_unstage, _ = await stage_hunk(repo, ch3, hunks3[0])
+    assert ok_unstage
+    st4 = await get_repo_state(repo)
+    assert st4.files[0].unstaged and not st4.files[0].staged
+
+    # Restore both unstaged edits and test DiffCommentModal queueing + immediate send
+    demo.write_text("\n".join(mod_lines) + "\n", encoding="utf-8")
+    prompts_log = tmp_path / "prompts.json"
+    fake_claude = tmp_path / "fake_comment_claude.py"
+    fake_claude.write_text(
+        f'''
+import json
+import sys
+from pathlib import Path
+
+LOG = Path({str(prompts_log)!r})
+captured = []
+
+sys.stdout.write(json.dumps({{
+    "type": "system",
+    "subtype": "init",
+    "session_id": "cccc1111-2222-3333-4444-555555555555",
+    "model": "claude-sonnet-5",
+    "permissionMode": "default",
+}}) + "\\n")
+sys.stdout.flush()
+
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    if msg.get("type") == "user":
+        captured.append(msg["message"]["content"][0]["text"])
+        LOG.write_text(json.dumps(captured), encoding="utf-8")
+        sys.stdout.write(json.dumps({{
+            "type": "result",
+            "subtype": "success",
+            "is_error": False,
+            "duration_ms": 50,
+            "num_turns": 1,
+            "result": "Reviewed",
+        }}) + "\\n")
+        sys.stdout.flush()
+''',
+        encoding="utf-8",
+    )
+
+    app = AgWrapApp(
+        adapter=ADAPTERS["claude"],
+        cmd=[sys.executable, str(fake_claude)],
+        cwd=repo,
+        screensaver_enabled=False,
+    )
+
+    async with app.run_test(size=(128, 38)) as pilot:
+        stream = app.query_one("#agent-stream", AtmosphericRichLog)
+        diff_view = app.query_one("#diff-view", RichLog)
+        diff_meta = app.query_one("#diff-meta", Static)
+        await _wait_until(lambda: "Session cccc1111 ready" in _stream_text(stream), timeout=4.0)
+        await _wait_until(lambda: "diff --git a/hunk_demo.py" in _stream_text(diff_view), timeout=4.0)
+
+        diff_view.focus()
+        await pilot.press("c")
+        await _wait_until(lambda: isinstance(app.screen, DiffCommentModal), timeout=4.0)
+        assert len(app.screen.query("Button")) == 0
+        app.screen.query_one("#comment-input", Input).value = "Rename top line"
+        await pilot.press("ctrl+a")
+        await _wait_until(lambda: not isinstance(app.screen, DiffCommentModal), timeout=4.0)
+        await pilot.pause()
+
+        assert "◈ 1 review" in str(diff_meta.render())
+        assert "◈ review" in _stream_text(diff_view)
+
+        await pilot.press("n")
+        await pilot.press("c")
+        await _wait_until(lambda: isinstance(app.screen, DiffCommentModal), timeout=4.0)
+        app.screen.query_one("#comment-input", Input).value = "Refactor bottom line"
+        await pilot.press("enter")
+        await _wait_until(lambda: not isinstance(app.screen, DiffCommentModal), timeout=4.0)
+
+        await _wait_until(lambda: prompts_log.exists(), timeout=4.0)
+        sent = json.loads(prompts_log.read_text(encoding="utf-8"))[-1]
+        assert "hunk_demo.py" in sent
+        assert "Rename top line" in sent
+        assert "Refactor bottom line" in sent
+        assert "◈ 1 review" not in str(diff_meta.render())
+
+
+async def test_context_gauge_notifications_and_all_screensavers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agwrap.events import ContextUsageEvent, PermissionRequestEvent
+
+    cfg_dir = tmp_path / "cfg"
+    monkeypatch.setenv("AGWRAP_CONFIG_DIR", str(cfg_dir))
+
+    # 1) OSC 9 & OSC 777 sanitization + enable/disable handling
+    seq9 = format_osc_notification("agwrap;ok", "Done\nnext\x07", protocol="osc9")
+    assert seq9.startswith("\x1b]9;") and seq9.endswith("\x07")
+    assert "\n" not in seq9[5:-1]
+    assert ";" not in seq9[5:-1]
+    assert "\x07" not in seq9[:-1]
+
+    seq777 = format_osc_notification("agwrap", "Ready", protocol="osc777")
+    assert seq777 == "\x1b]777;notify;agwrap;Ready\x07"
+
+    buf = io.StringIO()
+    assert send_terminal_notification("agwrap", "Task finished", enabled=True, stream=buf, protocol="osc9")
+    assert "\x1b]9;agwrap: Task finished\x07" == buf.getvalue()
+
+    buf_off = io.StringIO()
+    assert not send_terminal_notification("agwrap", "Ignored", enabled=False, stream=buf_off)
+    assert buf_off.getvalue() == ""
+
+    # 2) All 8 screensaver scenes render cleanly without opaque bg or block chars
+    expected_scenes = ("orbit", "aurora", "constellation", "rain", "helix", "pulse", "horizon", "vortex")
+    assert SCREENSAVER_SCENES == expected_scenes
+    buf_console = Console(width=84, color_system="truecolor", force_terminal=True)
+    rendered_frames = []
+    for idx, scene in enumerate(SCREENSAVER_SCENES, start=1):
+        txt = render_screensaver_frame(scene, width=84, height=24, tick=4.0, clock_str="09:45")
+        plain = txt.plain
+        assert f"({idx}/8)" in plain
+        assert "░" not in plain and "▒" not in plain
+        for seg in buf_console.render(txt):
+            bg = seg.style.bgcolor if seg.style else None
+            assert bg is None or bg.is_default, f"Unexpected solid bg in scene {scene}: {bg!r}"
+        rendered_frames.append(plain)
+    assert len(set(rendered_frames)) == 8
+
+    # 3) Live context micro-gauge, :notify persistence, & Alt+0 background attention jump
+    repo = tmp_path / "notify_ws"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / "README.md").write_text("# Notify Demo\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "init")
+
+    fake_claude = tmp_path / "fake_notify_claude.py"
+    fake_claude.write_text(
+        '''
+import json
+import sys
+
+sys.stdout.write(json.dumps({
+    "type": "system",
+    "subtype": "init",
+    "session_id": "dddd1111-2222-3333-4444-555555555555",
+    "model": "claude-sonnet-5",
+    "permissionMode": "default",
+}) + "\\n")
+sys.stdout.flush()
+for _ in sys.stdin:
+    pass
+''',
+        encoding="utf-8",
+    )
+
+    app = AgWrapApp(
+        adapter=ADAPTERS["claude"],
+        cmd=[sys.executable, str(fake_claude)],
+        cwd=repo,
+        screensaver_enabled=False,
+    )
+
+    async with app.run_test(size=(132, 38)) as pilot:
+        stream = app.query_one("#agent-stream", AtmosphericRichLog)
+        banner = app.query_one("#status-banner", StatusBanner)
+        cmd_input = app.query_one("#command-input", CommandInput)
+        await _wait_until(lambda: "Session dddd1111 ready" in _stream_text(stream), timeout=4.0)
+
+        s1 = app.active_session
+        assert s1 is not None
+        s1._handle_event(ContextUsageEvent(context_tokens=172_000, context_window=200_000))
+        await pilot.pause()
+        assert "ctx ▰▰▰▰▱ 86% ⚠" in _banner_text(banner)
+
+        cmd_input.focus()
+        cmd_input.value = ":notify off"
+        await pilot.press("enter")
+        await _wait_until(lambda: app._notifications_enabled is False, timeout=4.0)
+        assert load_settings()["notifications_enabled"] is False
+
+        cmd_input.value = ":notify on"
+        await pilot.press("enter")
+        await _wait_until(lambda: app._notifications_enabled is True, timeout=4.0)
+        assert load_settings()["notifications_enabled"] is True
+
+        # Start second foreground session and emit permission alert on background s1
+        s2 = await app.create_session(
+            adapter=ADAPTERS["claude"],
+            cmd=[sys.executable, str(fake_claude)],
+            title="worker-two",
+        )
+        await _wait_until(lambda: s2.transport.is_running, timeout=4.0)
+        assert app.active_session is s2
+
+        s1._handle_event(
+            PermissionRequestEvent(
+                request_id="req_bg_1",
+                tool_name="Bash",
+                summary="pytest",
+                raw_input={"command": "pytest"},
+            )
+        )
+        await pilot.pause()
+        assert "⏳1" in _banner_text(banner)
+
+        # Alt+0 jumps directly to the background session requesting approval
+        await pilot.press("alt+0")
+        await _wait_until(
+            lambda: app.active_session is s1 and isinstance(app.screen, PermissionModal),
+            timeout=4.0,
+        )
+        await pilot.press("n")
+        await _wait_until(lambda: not isinstance(app.screen, PermissionModal), timeout=4.0)
