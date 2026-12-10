@@ -124,6 +124,7 @@ WRAPPER_COMMANDS: list[AgentCommand] = [
     AgentCommand(":interrupt", "Interrupt active turn (Ctrl+X)"),
     AgentCommand(":clear", "Clear the active session stream output"),
     AgentCommand(":diff", "Cycle diff layout (split / fullscreen / off)", takes_args=True, arg_hint="[full|split|off]"),
+    AgentCommand(":screensaver", "Launch or configure ASCII screensaver (on/off/sec/scene)", takes_args=True, arg_hint="[on|off|sec|scene]"),
     AgentCommand(":quit", "Stop all agents cleanly and exit agwrap"),
 ]
 

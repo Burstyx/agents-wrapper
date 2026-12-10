@@ -149,3 +149,64 @@ def append_prompt_history(prompt: str, limit: int = 500) -> None:
         path.write_text(payload, encoding="utf-8")
     except Exception:
         return
+
+
+DEFAULT_SETTINGS: dict[str, object] = {
+    "screensaver_enabled": True,
+    "screensaver_timeout": 120,
+    "screensaver_scene": "orbit",
+}
+
+
+def settings_file_path() -> Path:
+    """Return path to persistent agwrap settings JSON file."""
+    override = os.environ.get("AGWRAP_CONFIG_DIR")
+    if override:
+        return Path(override).expanduser() / "settings.json"
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(xdg).expanduser() if xdg else (Path.home() / ".config")
+    return base / "agwrap" / "settings.json"
+
+
+def load_settings() -> dict[str, object]:
+    """Load persistent agwrap settings merged with DEFAULT_SETTINGS."""
+    settings = dict(DEFAULT_SETTINGS)
+    path = settings_file_path()
+    if not path.is_file():
+        return settings
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return settings
+    if not isinstance(raw, dict):
+        return settings
+
+    if isinstance(raw.get("screensaver_enabled"), bool):
+        settings["screensaver_enabled"] = raw["screensaver_enabled"]
+    timeout_val = raw.get("screensaver_timeout")
+    if isinstance(timeout_val, (int, float)) and not isinstance(timeout_val, bool):
+        settings["screensaver_timeout"] = max(10, int(timeout_val))
+    scene_val = raw.get("screensaver_scene")
+    if isinstance(scene_val, str) and scene_val.strip():
+        settings["screensaver_scene"] = scene_val.strip().lower()
+    return settings
+
+
+def save_settings(updates: dict[str, object]) -> dict[str, object]:
+    """Persist updated settings keys into settings.json and return the merged dict."""
+    merged = load_settings()
+    for key, val in updates.items():
+        if key == "screensaver_enabled":
+            merged[key] = bool(val)
+        elif key == "screensaver_timeout" and isinstance(val, (int, float)):
+            merged[key] = max(10, int(val))
+        elif key == "screensaver_scene" and isinstance(val, str) and val.strip():
+            merged[key] = val.strip().lower()
+    path = settings_file_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(merged, indent=2) + "\n", encoding="utf-8")
+    except Exception:
+        pass
+    return merged
+

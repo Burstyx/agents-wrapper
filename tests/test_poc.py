@@ -15,7 +15,7 @@ from textual.widgets import Input, ListView, RichLog
 
 from agwrap.adapters import ADAPTERS, detect_installed_adapters, resolve_adapter
 from agwrap.cli import build_parser
-from agwrap.files import fuzzy_match_files, load_prompt_history
+from agwrap.files import fuzzy_match_files, load_prompt_history, load_settings
 from agwrap.git_diff import (
     get_file_diff,
     get_repo_state,
@@ -39,9 +39,11 @@ from agwrap.ui.ascii_fx import (
     render_blended_cells,
 )
 from agwrap.ui.markdown_fx import render_assistant_markdown
+from agwrap.ui.screensaver_fx import SCREENSAVER_SCENES, render_screensaver_frame
 from agwrap.ui.usage_fx import render_usage_card
 from agwrap.ui.widgets import (
     AgentLauncherModal,
+    AsciiScreensaverModal,
     AskUserQuestionModal,
     CommandInput,
     DiffExplorerPane,
@@ -1621,4 +1623,115 @@ for _ in sys.stdin:
             lambda: not isinstance(app.screen, ResumeConversationModal) and len(app.sessions) == 2,
             timeout=4.0,
         )
+
+
+async def test_ascii_screensaver_scenes_toggle_and_idle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg_dir = tmp_path / "cfg"
+    monkeypatch.setenv("AGWRAP_CONFIG_DIR", str(cfg_dir))
+
+    # 1) Verify all 4 scenes produce distinct non-empty transparent frames without block chars
+    frames = []
+    buf_console = Console(width=84, color_system="truecolor", force_terminal=True)
+    for scene in SCREENSAVER_SCENES:
+        txt = render_screensaver_frame(scene, width=84, height=24, tick=3.5, clock_str="14:32")
+        plain = txt.plain
+        assert plain.strip() != ""
+        assert "14:32" in plain
+        assert "░" not in plain and "▒" not in plain
+        for seg in buf_console.render(txt):
+            bg = seg.style.bgcolor if seg.style else None
+            assert bg is None or bg.is_default, f"Unexpected solid bg in scene {scene}: {bg!r}"
+        frames.append(plain)
+    assert len(set(frames)) == 4
+
+    repo = tmp_path / "saver_ws"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / "README.md").write_text("# Saver WS\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "init")
+
+    fake_claude = tmp_path / "fake_saver_claude.py"
+    fake_claude.write_text(
+        '''
+import json
+import sys
+
+sys.stdout.write(json.dumps({
+    "type": "system",
+    "subtype": "init",
+    "session_id": "77777777-1111-2222-3333-444444444444",
+    "model": "claude-sonnet-5",
+    "permissionMode": "default",
+}) + "\\n")
+sys.stdout.flush()
+for _ in sys.stdin:
+    pass
+''',
+        encoding="utf-8",
+    )
+
+    app = AgWrapApp(
+        adapter=ADAPTERS["claude"],
+        cmd=[sys.executable, str(fake_claude)],
+        cwd=repo,
+    )
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        stream = app.query_one("#agent-stream", AtmosphericRichLog)
+        cmd_input = app.query_one("#command-input", CommandInput)
+        await _wait_until(lambda: "Session 77777777 ready" in _stream_text(stream), timeout=4.0)
+
+        # Manual launch via `:screensaver`
+        cmd_input.focus()
+        cmd_input.value = ":screensaver"
+        await pilot.press("enter")
+        await _wait_until(lambda: isinstance(app.screen, AsciiScreensaverModal), timeout=4.0)
+        assert len(app.screen.query("Button")) == 0
+
+        # Compositor strips on AsciiScreensaverModal keep native default background everywhere
+        for strip in app.screen._compositor.render_strips(app.screen.size):
+            for seg in strip:
+                bg = seg.style.bgcolor if seg.style else None
+                assert bg is None or bg.is_default, f"Unexpected solid bg in screensaver modal: {bg!r}"
+
+        # Space switches scene; any other key wakes cleanly without leaking text
+        await pilot.press("space")
+        await pilot.pause()
+        assert app.screen._scene == "aurora"
+
+        await pilot.press("escape")
+        await _wait_until(lambda: not isinstance(app.screen, AsciiScreensaverModal), timeout=4.0)
+        assert load_settings()["screensaver_scene"] == "aurora"
+
+        # Idle timeout triggers AsciiScreensaverModal automatically
+        app._last_activity_at -= 200.0
+        app._check_screensaver_idle()
+        await _wait_until(lambda: isinstance(app.screen, AsciiScreensaverModal), timeout=4.0)
+
+        # Pressing 'd' disables screensaver persistently and prevents idle re-launch
+        await pilot.press("d")
+        await _wait_until(lambda: not isinstance(app.screen, AsciiScreensaverModal), timeout=4.0)
+        assert app._screensaver_enabled is False
+        assert load_settings()["screensaver_enabled"] is False
+
+        app._last_activity_at -= 200.0
+        app._check_screensaver_idle()
+        await pilot.pause()
+        assert not isinstance(app.screen, AsciiScreensaverModal)
+
+        # `:screensaver on` and `:screensaver 45` re-enable and persist timeout
+        cmd_input.focus()
+        cmd_input.value = ":screensaver on"
+        await pilot.press("enter")
+        await _wait_until(lambda: app._screensaver_enabled is True, timeout=4.0)
+        assert load_settings()["screensaver_enabled"] is True
+
+        cmd_input.value = ":screensaver 45"
+        await pilot.press("enter")
+        await _wait_until(lambda: app._screensaver_timeout == 45, timeout=4.0)
+        assert load_settings()["screensaver_timeout"] == 45
+
 

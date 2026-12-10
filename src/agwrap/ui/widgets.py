@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from datetime import datetime
 from pathlib import Path
 
 from rich.color import Color as RichColor
@@ -31,6 +32,11 @@ from agwrap.files import append_prompt_history, load_prompt_history
 from agwrap.git_diff import FileChange, RepoState
 from agwrap.history import SavedConversation, discover_conversations, format_relative_time
 from agwrap.session import ACTIVE_STATES, AgentSession, AgentState, ToolRecord
+from agwrap.ui.screensaver_fx import (
+    SCENE_LABELS,
+    SCREENSAVER_SCENES,
+    render_screensaver_frame,
+)
 
 _SPINNER_FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
 _WAVE_FRAMES = ("≈", "∼", "~", "≈", "∿", "~")
@@ -1615,6 +1621,70 @@ class ToolOutputsModal(ModalScreen[None]):
 
     def action_close(self) -> None:
         self.dismiss(None)
+
+
+class AsciiScreensaverModal(ModalScreen[dict[str, object]]):
+    """Full-screen transparent generative ASCII screensaver with instant wake."""
+
+    def __init__(self, scene: str = "orbit") -> None:
+        super().__init__()
+        self._scene = scene if scene in SCREENSAVER_SCENES else SCREENSAVER_SCENES[0]
+        self._tick: float = 0.0
+        self._timer: Timer | None = None
+
+    def compose(self):
+        yield Static("", id="screensaver-canvas", markup=False)
+
+    def on_mount(self) -> None:
+        self._render_canvas()
+        self._timer = self.set_interval(0.065, self._advance)
+
+    def on_unmount(self) -> None:
+        if self._timer is not None:
+            self._timer.stop()
+            self._timer = None
+
+    def _advance(self) -> None:
+        self._tick += 1.0
+        self._render_canvas()
+
+    def _render_canvas(self) -> None:
+        canvas = self.query_one("#screensaver-canvas", Static)
+        w = canvas.size.width or self.size.width or 80
+        h = canvas.size.height or self.size.height or 24
+        frame = render_screensaver_frame(
+            self._scene,
+            width=max(20, w),
+            height=max(8, h),
+            tick=self._tick,
+            clock_str=datetime.now().strftime("%H:%M"),
+        )
+        canvas.update(frame)
+
+    def on_resize(self, _event: events.Resize) -> None:
+        self._render_canvas()
+
+    def on_key(self, event: events.Key) -> None:
+        event.prevent_default()
+        event.stop()
+        if event.key in ("space", "right", "tab"):
+            idx = SCREENSAVER_SCENES.index(self._scene)
+            self._scene = SCREENSAVER_SCENES[(idx + 1) % len(SCREENSAVER_SCENES)]
+            self._render_canvas()
+            return
+        if event.key == "left":
+            idx = SCREENSAVER_SCENES.index(self._scene)
+            self._scene = SCREENSAVER_SCENES[(idx - 1) % len(SCREENSAVER_SCENES)]
+            self._render_canvas()
+            return
+        if event.key == "d":
+            self.dismiss({"disable": True, "scene": self._scene})
+            return
+        self.dismiss({"disable": False, "scene": self._scene})
+
+    def on_click(self, event: events.Click) -> None:
+        event.stop()
+        self.dismiss({"disable": False, "scene": self._scene})
 
 
 class CommandInput(TextArea):

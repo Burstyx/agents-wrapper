@@ -432,3 +432,17 @@ FooterKey .footer-key--description {
     background: transparent;
     color: #71717a;
 }
+
+AsciiScreensaverModal {
+    background: ansi_default;
+    padding: 0;
+    margin: 0;
+}
+
+#screensaver-canvas {
+    width: 1fr;
+    height: 1fr;
+    background: transparent;
+    padding: 0;
+    margin: 0;
+}

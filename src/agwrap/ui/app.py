@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import time
 from pathlib import Path
 
 from rich.text import Text
@@ -17,7 +18,7 @@ from textual.timer import Timer
 from textual.widgets import Footer, ListView, RichLog, Static, TextArea
 
 from agwrap.adapters import ADAPTERS, WRAPPER_COMMANDS, AgentAdapter, AgentCommand
-from agwrap.files import fuzzy_match_files, list_workspace_files
+from agwrap.files import fuzzy_match_files, list_workspace_files, load_settings, save_settings
 from agwrap.git_diff import (
     FileChange,
     RepoState,
@@ -32,8 +33,10 @@ from agwrap.history import PreviewTurn, SavedConversation
 from agwrap.session import ACTIVE_STATES, AgentSession, AgentState
 from agwrap.transports import _derive_agy_base_cmd
 from agwrap.ui.ascii_fx import AtmosphericRichLog
+from agwrap.ui.screensaver_fx import SCENE_LABELS, SCREENSAVER_SCENES
 from agwrap.ui.widgets import (
     AgentLauncherModal,
+    AsciiScreensaverModal,
     AskUserQuestionModal,
     CommandInput,
     ConfirmRevertModal,
@@ -133,6 +136,8 @@ class AgWrapCommandProvider(Provider):
             ("Agent: Stop Active", "Terminate the active agent process", app.action_stop_agent),
             ("Agent: Start Active", "Start the active agent if stopped", app.action_start_agent),
             ("View: Clear Stream", "Clear the active session output stream (Ctrl+L)", app.action_clear_stream),
+            ("View: Launch ASCII Screensaver", "Preview full-screen ASCII screensaver now (:screensaver)", app.action_launch_screensaver),
+            ("View: Toggle ASCII Screensaver", "Enable or disable idle ASCII screensaver (:screensaver toggle)", app.action_toggle_screensaver),
         ]
         for idx, sess in enumerate(app.sessions, start=1):
             entries.append(
@@ -215,11 +220,30 @@ class AgWrapApp(App[None]):
         sandbox: bool = False,
         debug_log: Path | None = None,
         open_launcher: bool = False,
+        screensaver_enabled: bool | None = None,
+        screensaver_timeout: int | None = None,
     ) -> None:
         super().__init__(ansi_color=True)
         ScrollBar.renderer = HairlineScrollBarRender
         self.register_theme(OBSIDIAN_THEME)
         self.theme = "obsidian"
+
+        cfg = load_settings()
+        self._screensaver_enabled: bool = (
+            bool(cfg["screensaver_enabled"])
+            if screensaver_enabled is None
+            else bool(screensaver_enabled)
+        )
+        self._screensaver_timeout: int = (
+            max(10, int(screensaver_timeout))
+            if screensaver_timeout is not None
+            else int(cfg["screensaver_timeout"])
+        )
+        raw_scene = str(cfg.get("screensaver_scene") or "orbit")
+        self._screensaver_scene: str = (
+            raw_scene if raw_scene in SCREENSAVER_SCENES else SCREENSAVER_SCENES[0]
+        )
+        self._last_activity_at: float = time.monotonic()
 
         self._initial_adapter = adapter
         self._initial_cmd = list(cmd) if cmd else (list(adapter.default_cmd) if adapter else None)
@@ -545,6 +569,7 @@ class AgWrapApp(App[None]):
         if self._unmounting:
             return
 
+        self._touch_activity()
         self._sync_banner_timer()
 
         if kind == "git_hint":
@@ -609,6 +634,8 @@ class AgWrapApp(App[None]):
             return
         if isinstance(self.screen, (PermissionModal, AskUserQuestionModal)):
             return
+        if isinstance(self.screen, AsciiScreensaverModal):
+            self.screen.dismiss({"disable": False, "scene": self._screensaver_scene})
 
         req = session.pending_permission
 
@@ -629,6 +656,8 @@ class AgWrapApp(App[None]):
             return
         if isinstance(self.screen, (PermissionModal, AskUserQuestionModal)):
             return
+        if isinstance(self.screen, AsciiScreensaverModal):
+            self.screen.dismiss({"disable": False, "scene": self._screensaver_scene})
 
         req = session.pending_question
 
@@ -698,6 +727,7 @@ class AgWrapApp(App[None]):
 
     async def _periodic_git_poll(self) -> None:
         await self.refresh_git_state(force=False, from_agent=False)
+        self._check_screensaver_idle()
 
     async def refresh_git_state(self, force: bool = False, from_agent: bool = False) -> None:
         if self._refresh_in_flight or self._unmounting:
@@ -747,9 +777,12 @@ class AgWrapApp(App[None]):
         return focused is not None and diff_pane.first() in focused.ancestors_with_self
 
     async def _render_file_list(self) -> None:
-        if self._unmounting:
+        if self._unmounting or not self.is_running:
             return
-        file_list = self.query_one("#file-list", ListView)
+        file_lists = self.query("#file-list")
+        if not file_lists:
+            return
+        file_list = file_lists.first(ListView)
         files = self._repo_state.files
 
         target_path = self._selected_path
@@ -772,10 +805,14 @@ class AgWrapApp(App[None]):
         await self._render_selected_diff(files[selected_idx])
 
     async def _render_selected_diff(self, change: FileChange | None) -> None:
-        if self._unmounting:
+        if self._unmounting or not self.is_running:
             return
-        meta = self.query_one("#diff-meta", Static)
-        diff_view = self.query_one("#diff-view", RichLog)
+        diff_metas = self.query("#diff-meta")
+        diff_views = self.query("#diff-view")
+        if not diff_metas or not diff_views:
+            return
+        meta = diff_metas.first(Static)
+        diff_view = diff_views.first(RichLog)
         diff_view.clear()
         self._current_hunk_lines = []
         self._current_hunk_idx = -1
@@ -1075,6 +1112,8 @@ class AgWrapApp(App[None]):
                 self._apply_diff_state(open=False, fullscreen=False)
             else:
                 self.action_toggle_diff()
+        elif cmd == ":screensaver":
+            self._handle_screensaver_cmd(arg)
         elif cmd in (":quit", ":q", ":exit"):
             await self.action_quit()
         else:
@@ -1309,6 +1348,123 @@ class AgWrapApp(App[None]):
 
     def action_cycle_permission_mode(self) -> None:
         self.action_open_mode_picker()
+
+    def _touch_activity(self) -> None:
+        self._last_activity_at = time.monotonic()
+
+    def on_key(self, _event) -> None:
+        self._touch_activity()
+
+    def on_mouse_down(self, _event) -> None:
+        self._touch_activity()
+
+    def on_mouse_move(self, _event) -> None:
+        self._touch_activity()
+
+    def _check_screensaver_idle(self) -> None:
+        if not self._screensaver_enabled or self._unmounting:
+            return
+        if len(self.screen_stack) > 1:
+            return
+        if any(s.state in ACTIVE_STATES for s in self.sessions):
+            self._touch_activity()
+            return
+        if (time.monotonic() - self._last_activity_at) >= self._screensaver_timeout:
+            self.action_launch_screensaver()
+
+    def action_launch_screensaver(self) -> None:
+        if (
+            isinstance(self.screen, AsciiScreensaverModal)
+            or len(self.screen_stack) > 1
+            or self._unmounting
+        ):
+            return
+
+        def _on_wake(result: dict[str, object] | None) -> None:
+            self._touch_activity()
+            if result:
+                chosen_scene = result.get("scene")
+                if (
+                    isinstance(chosen_scene, str)
+                    and chosen_scene in SCREENSAVER_SCENES
+                    and chosen_scene != self._screensaver_scene
+                ):
+                    self._screensaver_scene = chosen_scene
+                    save_settings({"screensaver_scene": chosen_scene})
+                if result.get("disable"):
+                    self._screensaver_enabled = False
+                    save_settings({"screensaver_enabled": False})
+                    self._write_wrapper_note(
+                        "Écran de veille ASCII désactivé (:screensaver on pour réactiver)."
+                    )
+            if not self._unmounting and self.active_session is not None:
+                self.query_one("#command-input", CommandInput).focus()
+
+        self.push_screen(AsciiScreensaverModal(scene=self._screensaver_scene), _on_wake)
+
+    def action_toggle_screensaver(self) -> None:
+        self._screensaver_enabled = not self._screensaver_enabled
+        save_settings({"screensaver_enabled": self._screensaver_enabled})
+        self._touch_activity()
+        if self._screensaver_enabled:
+            self._write_wrapper_note(
+                f"Écran de veille ASCII activé ({self._screensaver_timeout}s · scène {self._screensaver_scene})."
+            )
+        else:
+            self._write_wrapper_note(
+                "Écran de veille ASCII désactivé (:screensaver on pour réactiver)."
+            )
+
+    def _handle_screensaver_cmd(self, arg: str) -> None:
+        low = arg.strip().lower()
+        if not low:
+            self.action_launch_screensaver()
+            return
+        if low in ("off", "disable", "0"):
+            self._screensaver_enabled = False
+            save_settings({"screensaver_enabled": False})
+            self._touch_activity()
+            self._write_wrapper_note(
+                "Écran de veille ASCII désactivé (:screensaver on pour réactiver)."
+            )
+            return
+        if low in ("on", "enable"):
+            self._screensaver_enabled = True
+            save_settings({"screensaver_enabled": True})
+            self._touch_activity()
+            self._write_wrapper_note(
+                f"Écran de veille ASCII activé ({self._screensaver_timeout}s · scène {self._screensaver_scene})."
+            )
+            return
+        if low == "toggle":
+            self.action_toggle_screensaver()
+            return
+        if low == "status":
+            etat = "activé" if self._screensaver_enabled else "désactivé"
+            self._write_wrapper_note(
+                f"Écran de veille {etat} · délai {self._screensaver_timeout}s · scène {SCENE_LABELS.get(self._screensaver_scene, self._screensaver_scene)}"
+            )
+            return
+        if low in SCREENSAVER_SCENES:
+            self._screensaver_scene = low
+            save_settings({"screensaver_scene": low})
+            self._touch_activity()
+            self._write_wrapper_note(
+                f"Scène écran de veille → {SCENE_LABELS.get(low, low)} ({low})."
+            )
+            return
+        if low.isdigit():
+            secs = max(10, int(low))
+            self._screensaver_timeout = secs
+            save_settings({"screensaver_timeout": secs})
+            self._touch_activity()
+            self._write_wrapper_note(f"Délai écran de veille réglé sur {secs}s.")
+            return
+        scenes_txt = "|".join(SCREENSAVER_SCENES)
+        self._write_wrapper_note(
+            f"Usage :screensaver [on|off|toggle|status|<secondes>|{scenes_txt}]",
+            error=True,
+        )
 
     def action_handle_escape(self) -> None:
         if self._diff_focused():

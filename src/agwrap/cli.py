@@ -100,6 +100,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Target workspace directory (defaults to current working directory).",
     )
     parser.add_argument(
+        "--no-screensaver",
+        action="store_true",
+        help="Disable idle ASCII screensaver for this run.",
+    )
+    parser.add_argument(
         "--list-adapters",
         action="store_true",
         help="List built-in agent adapters and wrapper commands, then exit.",
@@ -125,6 +130,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Error: --cwd path is not an existing directory: {cwd}", file=sys.stderr)
         return 2
 
+    screensaver_override = False if args.no_screensaver else None
+
     if args.cmd is None and args.adapter is None:
         app = AgWrapApp(
             cwd=cwd,
@@ -137,6 +144,7 @@ def main(argv: list[str] | None = None) -> int:
             sandbox=args.sandbox,
             debug_log=args.debug_ndjson,
             open_launcher=True,
+            screensaver_enabled=screensaver_override,
         )
         app.run()
         return 0
@@ -160,6 +168,7 @@ def main(argv: list[str] | None = None) -> int:
         sandbox=args.sandbox,
         debug_log=args.debug_ndjson,
         open_launcher=False,
+        screensaver_enabled=screensaver_override,
     )
     app.run()
     return 0
