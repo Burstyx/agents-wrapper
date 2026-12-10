@@ -3,12 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import difflib
 import hashlib
 import os
 import re
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 
+from pygments.lexer import Lexer
+from pygments.lexers import TextLexer, get_lexer_by_name, get_lexer_for_filename
+from pygments.styles import get_style_by_name
+from pygments.token import _TokenType
+from pygments.util import ClassNotFound
+from rich.style import Style
 from rich.text import Text
 
 _HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$")
@@ -591,41 +599,262 @@ async def merge_worktree_branch(repo_root: Path, branch: str) -> tuple[bool, str
     return False, err.strip() or out.strip() or f"Conflit lors du merge de {clean_branch}"
 
 
+_DIFF_SYNTAX_STYLE = get_style_by_name("monokai")
+_DIFF_ADDED_BG = "#0c1f14"
+_DIFF_ADDED_EMPH_BG = "#173c26"
+_DIFF_REMOVED_BG = "#261113"
+_DIFF_REMOVED_EMPH_BG = "#471c20"
+_MAX_HIGHLIGHT_CHARS = 200_000
+_MAX_HIGHLIGHT_LINE_LEN = 4_000
+
+_EXTRA_BASENAME_ALIASES: dict[str, str] = {
+    "cargo.lock": "toml",
+    "uv.lock": "toml",
+    "poetry.lock": "toml",
+    "pnpm-lock.yaml": "yaml",
+    ".env": "bash",
+}
+
+_EXTRA_EXT_ALIASES: dict[str, str] = {
+    ".tcss": "css",
+    ".svelte": "html",
+    ".mdx": "markdown",
+    ".jsonl": "json",
+    ".ndjson": "json",
+    ".mjs": "javascript",
+    ".cjs": "javascript",
+    ".mts": "typescript",
+    ".cts": "typescript",
+    ".sql": "sql",
+}
+
+
+@lru_cache(maxsize=256)
+def _resolve_lexer_for_name(basename: str) -> Lexer | None:
+    low = basename.lower()
+    alias = _EXTRA_BASENAME_ALIASES.get(low)
+    if alias is None and low.startswith(".env."):
+        alias = "bash"
+    if alias is None:
+        alias = _EXTRA_EXT_ALIASES.get(Path(low).suffix)
+    try:
+        if alias is not None:
+            lexer = get_lexer_by_name(alias, stripnl=False, ensurenl=False)
+        else:
+            lexer = get_lexer_for_filename(basename, stripnl=False, ensurenl=False)
+    except ClassNotFound:
+        return None
+    if isinstance(lexer, TextLexer):
+        return None
+    return lexer
+
+
+def _resolve_lexer_for_path(file_path: str | None) -> Lexer | None:
+    if not file_path:
+        return None
+    basename = Path(file_path).name
+    if not basename:
+        return None
+    return _resolve_lexer_for_name(basename)
+
+
+def detect_diff_language(file_path: str | None) -> str | None:
+    """Return a concise language display name for a diff path, or None for plain text."""
+    lexer = _resolve_lexer_for_path(file_path)
+    return lexer.name if lexer is not None else None
+
+
+@lru_cache(maxsize=512)
+def _token_to_rich_style(
+    token_type: _TokenType,
+    bgcolor: str | None,
+    fallback_fg: str,
+) -> Style:
+    try:
+        spec = _DIFF_SYNTAX_STYLE.style_for_token(token_type)
+    except KeyError:
+        spec = {}
+    raw_fg = spec.get("color")
+    fg = f"#{raw_fg}" if raw_fg else fallback_fg
+    return Style(
+        color=fg,
+        bgcolor=bgcolor,
+        bold=bool(spec.get("bold")),
+        italic=bool(spec.get("italic")),
+        underline=bool(spec.get("underline")),
+    )
+
+
+def _extract_diff_header_path(line: str) -> str | None:
+    if line.startswith(("+++ ", "--- ")):
+        raw = line[4:].split("\t", 1)[0].strip()
+        if not raw or raw == "/dev/null":
+            return None
+        raw = _unquote_git_path(raw)
+        if raw.startswith(("a/", "b/")):
+            raw = raw[2:]
+        return raw or None
+    if line.startswith("diff --git "):
+        rest = line[len("diff --git ") :].strip()
+        match = re.search(r'\s(?:"?b/(.+?)"?)$', rest)
+        if match:
+            raw = match.group(1)
+            if rest.endswith('"') and not raw.startswith('"'):
+                raw = f'"{raw}"'
+            return _unquote_git_path(raw) or None
+    return None
+
+
+def _tokenize_code_lines(
+    code_lines: list[str],
+    lexer: Lexer,
+) -> list[list[tuple[str, _TokenType]]] | None:
+    if not code_lines:
+        return []
+    total_chars = sum(len(s) for s in code_lines)
+    if total_chars > _MAX_HIGHLIGHT_CHARS or any(len(s) > _MAX_HIGHLIGHT_LINE_LEN for s in code_lines):
+        return None
+    clean_lines = [s.replace("\r", "") if "\r" in s else s for s in code_lines]
+    joined = "\n".join(clean_lines)
+    per_line: list[list[tuple[str, _TokenType]]] = [[]]
+    for tok, val in lexer.get_tokens(joined):
+        if "\n" not in val:
+            if val:
+                per_line[-1].append((val, tok))
+            continue
+        parts = val.split("\n")
+        for p_idx, part in enumerate(parts):
+            if part:
+                per_line[-1].append((part, tok))
+            if p_idx < len(parts) - 1:
+                per_line.append([])
+    if len(per_line) != len(code_lines):
+        return None
+    return per_line
+
+
+def _compute_intraline_highlights(body_lines: list[str]) -> dict[int, list[tuple[int, int]]]:
+    ranges: dict[int, list[tuple[int, int]]] = {}
+    i = 0
+    total = len(body_lines)
+    while i < total:
+        if not body_lines[i].startswith("-"):
+            i += 1
+            continue
+        del_start = i
+        while i < total and body_lines[i].startswith("-"):
+            i += 1
+        del_end = i
+        add_start = i
+        while i < total and body_lines[i].startswith("+"):
+            i += 1
+        add_end = i
+        n = del_end - del_start
+        if n == (add_end - add_start) and 1 <= n <= 8:
+            for offset in range(n):
+                old_idx = del_start + offset
+                new_idx = add_start + offset
+                old_code = body_lines[old_idx][1:]
+                new_code = body_lines[new_idx][1:]
+                if not old_code or not new_code or len(old_code) > 300 or len(new_code) > 300:
+                    continue
+                matcher = difflib.SequenceMatcher(None, old_code, new_code, autojunk=False)
+                if matcher.ratio() < 0.4:
+                    continue
+                old_spans = [
+                    (i1, i2)
+                    for tag, i1, i2, _j1, _j2 in matcher.get_opcodes()
+                    if tag in ("replace", "delete") and i2 > i1
+                ]
+                new_spans = [
+                    (j1, j2)
+                    for tag, _i1, _i2, j1, j2 in matcher.get_opcodes()
+                    if tag in ("replace", "insert") and j2 > j1
+                ]
+                if old_spans:
+                    ranges[old_idx] = old_spans
+                if new_spans:
+                    ranges[new_idx] = new_spans
+    return ranges
+
+
+def _build_highlighted_code_text(
+    code: str,
+    tokens: list[tuple[str, _TokenType]] | None,
+    *,
+    bgcolor: str | None,
+    fallback_fg: str,
+    emph_ranges: list[tuple[int, int]] | None = None,
+    emph_bg: str | None = None,
+) -> Text:
+    segment = Text()
+    if tokens is not None:
+        for val, tok in tokens:
+            segment.append(val, style=_token_to_rich_style(tok, bgcolor, fallback_fg))
+    elif code:
+        segment.append(code, style=Style(color=fallback_fg, bgcolor=bgcolor))
+    if emph_ranges and emph_bg and segment.plain:
+        emph_style = Style(bgcolor=emph_bg)
+        max_len = len(segment.plain)
+        for start, end in emph_ranges:
+            clamped_start = max(0, min(start, max_len))
+            clamped_end = max(clamped_start, min(end, max_len))
+            if clamped_end > clamped_start:
+                segment.stylize(emph_style, clamped_start, clamped_end)
+    return segment
+
+
 def render_diff_with_hunks(
     diff_text: str,
     *,
     active_hunk_idx: int = -1,
     commented_hunks: set[int] | None = None,
+    file_path: str | None = None,
 ) -> tuple[Text, list[int]]:
-    """Render unified diff with dual old/new line numbers and return hunk line indices."""
+    """Render unified diff with syntax highlighting, intraline emphasis, and dual line numbers."""
     rendered = Text(no_wrap=False)
     hunk_lines: list[int] = []
     lines = diff_text.splitlines()
-    in_hunk = False
     old_ln = 0
     new_ln = 0
+    current_path: str | None = file_path
+    pending_old_path: str | None = None
 
-    for idx, line in enumerate(lines):
-        suffix = "\n" if idx < len(lines) - 1 else ""
+    idx = 0
+    total_lines = len(lines)
+    while idx < total_lines:
+        line = lines[idx]
+        suffix = "\n" if idx < total_lines - 1 else ""
         if line == "":
-            in_hunk = False
             if suffix:
                 rendered.append(suffix)
+            idx += 1
             continue
 
         if line.startswith("=== ["):
-            in_hunk = False
             rendered.append(line + suffix, style="bold #e4e4e7")
+            idx += 1
             continue
 
         if line.startswith(("diff --git ", "index ", "new file", "deleted file", "--- ", "+++ ")):
-            in_hunk = False
+            if line.startswith("diff --git "):
+                pending_old_path = None
+                parsed_path = _extract_diff_header_path(line)
+                current_path = parsed_path or file_path
+            elif line.startswith("--- "):
+                pending_old_path = _extract_diff_header_path(line)
+            elif line.startswith("+++ "):
+                parsed_path = _extract_diff_header_path(line)
+                if parsed_path:
+                    current_path = parsed_path
+                elif pending_old_path:
+                    current_path = pending_old_path
             rendered.append(line + suffix, style="#52525b")
+            idx += 1
             continue
 
         match = _HUNK_HEADER_RE.match(line)
         if match:
-            in_hunk = True
             old_ln = int(match.group(1))
             new_ln = int(match.group(3))
             hunk_ord = len(hunk_lines)
@@ -638,36 +867,138 @@ def render_diff_with_hunks(
                 rendered.append("  ◈ review", style="bold #a78bfa")
             if suffix:
                 rendered.append(suffix)
+
+            body_start = idx + 1
+            body_end = body_start
+            while body_end < total_lines:
+                nxt = lines[body_end]
+                if nxt == "" or nxt.startswith(
+                    ("=== [", "diff --git ", "index ", "new file", "deleted file", "--- ", "+++ ")
+                ):
+                    break
+                if _HUNK_HEADER_RE.match(nxt):
+                    break
+                body_end += 1
+
+            body_lines = lines[body_start:body_end]
+            lexer = _resolve_lexer_for_path(current_path)
+            tok_by_k: dict[int, list[tuple[str, _TokenType]]] = {}
+            if lexer is not None and body_lines:
+                old_map: list[int] = []
+                old_code: list[str] = []
+                new_map: list[int] = []
+                new_code: list[str] = []
+                has_old_edit = False
+                has_new_edit = False
+                for k, b_line in enumerate(body_lines):
+                    if b_line.startswith("-"):
+                        old_map.append(k)
+                        old_code.append(b_line[1:])
+                        has_old_edit = True
+                    elif b_line.startswith("+"):
+                        new_map.append(k)
+                        new_code.append(b_line[1:])
+                        has_new_edit = True
+                    elif b_line.startswith("\\") or (
+                        b_line.startswith("... (") and b_line.endswith("truncated)")
+                    ):
+                        continue
+                    else:
+                        code_part = b_line[1:] if b_line.startswith(" ") else b_line
+                        old_map.append(k)
+                        old_code.append(code_part)
+                        new_map.append(k)
+                        new_code.append(code_part)
+
+                if has_old_edit:
+                    old_tokens = _tokenize_code_lines(old_code, lexer)
+                    if old_tokens is not None:
+                        for k_pos, tks in zip(old_map, old_tokens):
+                            if body_lines[k_pos].startswith("-"):
+                                tok_by_k[k_pos] = tks
+
+                if has_new_edit or new_code:
+                    new_tokens = _tokenize_code_lines(new_code, lexer)
+                    if new_tokens is not None:
+                        for k_pos, tks in zip(new_map, new_tokens):
+                            if not body_lines[k_pos].startswith("-"):
+                                tok_by_k[k_pos] = tks
+
+            intraline = _compute_intraline_highlights(body_lines)
+            for k, b_line in enumerate(body_lines):
+                g_idx = body_start + k
+                b_suffix = "\n" if g_idx < total_lines - 1 else ""
+                if b_line.startswith("+"):
+                    gutter = f"     {new_ln:>4} │ "
+                    new_ln += 1
+                    rendered.append(gutter, style=f"#52525b on {_DIFF_ADDED_BG}")
+                    rendered.append("+", style=f"bold #4ade80 on {_DIFF_ADDED_BG}")
+                    rendered.append_text(
+                        _build_highlighted_code_text(
+                            b_line[1:],
+                            tok_by_k.get(k),
+                            bgcolor=_DIFF_ADDED_BG,
+                            fallback_fg="#86efac",
+                            emph_ranges=intraline.get(k),
+                            emph_bg=_DIFF_ADDED_EMPH_BG,
+                        )
+                    )
+                    if b_suffix:
+                        rendered.append(b_suffix)
+                elif b_line.startswith("-"):
+                    gutter = f"{old_ln:>4}      │ "
+                    old_ln += 1
+                    rendered.append(gutter, style=f"#52525b on {_DIFF_REMOVED_BG}")
+                    rendered.append("-", style=f"bold #f87171 on {_DIFF_REMOVED_BG}")
+                    rendered.append_text(
+                        _build_highlighted_code_text(
+                            b_line[1:],
+                            tok_by_k.get(k),
+                            bgcolor=_DIFF_REMOVED_BG,
+                            fallback_fg="#fca5a5",
+                            emph_ranges=intraline.get(k),
+                            emph_bg=_DIFF_REMOVED_EMPH_BG,
+                        )
+                    )
+                    if b_suffix:
+                        rendered.append(b_suffix)
+                elif b_line.startswith("\\"):
+                    rendered.append("          │ ", style="#52525b")
+                    rendered.append(b_line + b_suffix, style="#52525b")
+                elif b_line.startswith("... (") and b_line.endswith("truncated)"):
+                    rendered.append("          │ ", style="#52525b")
+                    rendered.append(b_line + b_suffix, style="italic #71717a")
+                else:
+                    gutter = f"{old_ln:>4} {new_ln:>4} │ "
+                    old_ln += 1
+                    new_ln += 1
+                    rendered.append(gutter, style="#52525b")
+                    if b_line.startswith(" "):
+                        rendered.append(" ", style="#52525b")
+                        ctx_code = b_line[1:]
+                    else:
+                        ctx_code = b_line
+                    rendered.append_text(
+                        _build_highlighted_code_text(
+                            ctx_code,
+                            tok_by_k.get(k),
+                            bgcolor=None,
+                            fallback_fg="#d4d4d8",
+                        )
+                    )
+                    if b_suffix:
+                        rendered.append(b_suffix)
+
+            idx = body_end
             continue
 
-        if not in_hunk:
-            rendered.append(line + suffix, style="#a1a1aa")
-            continue
-
-        if line.startswith("+"):
-            gutter = f"     {new_ln:>4} │ "
-            new_ln += 1
-            rendered.append(gutter, style="#52525b on #0c1f14")
-            rendered.append(line + suffix, style="#86efac on #0c1f14")
-        elif line.startswith("-"):
-            gutter = f"{old_ln:>4}      │ "
-            old_ln += 1
-            rendered.append(gutter, style="#52525b on #261113")
-            rendered.append(line + suffix, style="#fca5a5 on #261113")
-        elif line.startswith("\\"):
-            rendered.append("          │ ", style="#52525b")
-            rendered.append(line + suffix, style="#52525b")
-        else:
-            gutter = f"{old_ln:>4} {new_ln:>4} │ "
-            old_ln += 1
-            new_ln += 1
-            rendered.append(gutter, style="#52525b")
-            rendered.append(line + suffix, style="#d4d4d8")
+        rendered.append(line + suffix, style="#a1a1aa")
+        idx += 1
 
     return rendered, hunk_lines
 
 
-def render_diff_rich(diff_text: str) -> Text:
+def render_diff_rich(diff_text: str, *, file_path: str | None = None) -> Text:
     """Render unified diff text into a styled Rich Text object."""
-    text, _ = render_diff_with_hunks(diff_text)
+    text, _ = render_diff_with_hunks(diff_text, file_path=file_path)
     return text

@@ -18,6 +18,7 @@ from agwrap.cli import build_parser
 from agwrap.files import fuzzy_match_files, load_prompt_history, load_settings
 from agwrap.git_diff import (
     create_session_worktree,
+    detect_diff_language,
     get_file_diff,
     get_repo_state,
     merge_worktree_branch,
@@ -2447,3 +2448,212 @@ for _ in sys.stdin:
         )
         await pilot.press("n")
         await _wait_until(lambda: not isinstance(app.screen, PermissionModal), timeout=4.0)
+
+
+async def test_diff_syntax_highlighting_and_intraline_emphasis(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Language detection across standard extensions, wrapper overrides, and plain fallbacks
+    assert detect_diff_language("src/app.py") == "Python"
+    assert detect_diff_language("src/styles.tcss") == "CSS"
+    assert detect_diff_language("web/App.tsx") == "TSX"
+    assert detect_diff_language("db/schema.sql") == "SQL"
+    assert detect_diff_language(".env.local") == "Bash"
+    assert detect_diff_language("notes.txt") is None
+    assert detect_diff_language("mystery.xyzunknown") is None
+
+    # 2. Monokai syntax highlighting with zero #272822 leak, transparent context, and intraline emphasis
+    py_diff = "\n".join(
+        [
+            "diff --git a/sample.py b/sample.py",
+            "index 1111111..2222222 100644",
+            "--- a/sample.py",
+            "+++ b/sample.py",
+            "@@ -1,5 +1,6 @@",
+            " def greet(name: str) -> str:",
+            '-    msg = "old_value"',
+            '+    msg = "new_value"',
+            "     keep = True",
+            "+    count = 42  # updated",
+            "     return msg",
+        ]
+    )
+    rendered, hunks = render_diff_with_hunks(py_diff, active_hunk_idx=0)
+    assert len(hunks) == 1
+
+    console = Console(force_terminal=True, color_system="truecolor", width=160)
+    all_segs = [seg for seg in console.render(rendered) if seg.text]
+    assert not any(
+        seg.style is not None
+        and seg.style.bgcolor is not None
+        and seg.style.bgcolor.name.lower() in ("#272822", "#1e0010")
+        for seg in all_segs
+    )
+
+    line_texts = rendered.split("\n")
+    line_segs_by_idx = [
+        [s for s in console.render(lt) if s.text and s.text != "\n"] for lt in line_texts
+    ]
+
+    # Context lines remain transparent (bgcolor is None) while keeping keyword foregrounds
+    ctx_def_line = next(segs for segs in line_segs_by_idx if any("def" in s.text for s in segs))
+    assert all(s.style is None or s.style.bgcolor is None for s in ctx_def_line)
+    assert any(
+        s.text == "def" and s.style and s.style.color and s.style.color.name.lower() == "#66d9ef"
+        for s in ctx_def_line
+    )
+
+    ctx_ret_line = next(segs for segs in line_segs_by_idx if any("return" in s.text for s in segs))
+    assert all(s.style is None or s.style.bgcolor is None for s in ctx_ret_line)
+    assert any(
+        s.text == "return" and s.style and s.style.color and s.style.color.name.lower() == "#66d9ef"
+        for s in ctx_ret_line
+    )
+
+    # Added line has number (#ae81ff), comment (#959077), and #0c1f14 tint
+    count_line = next(segs for segs in line_segs_by_idx if any("42" in s.text for s in segs))
+    assert any(
+        s.text == "42"
+        and s.style
+        and s.style.color
+        and s.style.color.name.lower() == "#ae81ff"
+        and s.style.bgcolor
+        and s.style.bgcolor.name.lower() == "#0c1f14"
+        for s in count_line
+    )
+    assert any(
+        "# updated" in s.text
+        and s.style
+        and s.style.color
+        and s.style.color.name.lower() == "#959077"
+        for s in count_line
+    )
+
+    # Intraline emphasis highlights only changed substring while preserving string fg (#e6db74)
+    old_msg_line = next(segs for segs in line_segs_by_idx if any("old" in s.text for s in segs))
+    new_msg_line = next(segs for segs in line_segs_by_idx if any("new" in s.text for s in segs))
+    assert any(
+        s.text == "old"
+        and s.style
+        and s.style.color
+        and s.style.color.name.lower() == "#e6db74"
+        and s.style.bgcolor
+        and s.style.bgcolor.name.lower() == "#471c20"
+        for s in old_msg_line
+    )
+    assert any(
+        s.text == "new"
+        and s.style
+        and s.style.color
+        and s.style.color.name.lower() == "#e6db74"
+        and s.style.bgcolor
+        and s.style.bgcolor.name.lower() == "#173c26"
+        for s in new_msg_line
+    )
+
+    # 3. Old/new side isolation prevents docstring/multiline corruption across -/+ pairs
+    ml_diff = "\n".join(
+        [
+            "diff --git a/ml.py b/ml.py",
+            "--- a/ml.py",
+            "+++ b/ml.py",
+            "@@ -1,3 +1,4 @@",
+            '-doc = """old',
+            '+doc = """new',
+            ' end"""',
+            "+return 42",
+        ]
+    )
+    ml_rendered, _ = render_diff_with_hunks(ml_diff)
+    ml_lines = [
+        [s for s in console.render(lt) if s.text and s.text != "\n"]
+        for lt in ml_rendered.split("\n")
+    ]
+    ml_ret = next(segs for segs in ml_lines if any("return" in s.text for s in segs))
+    assert any(
+        s.text == "return" and s.style and s.style.color and s.style.color.name.lower() == "#66d9ef"
+        for s in ml_ret
+    )
+    assert any(
+        s.text == "42" and s.style and s.style.color and s.style.color.name.lower() == "#ae81ff"
+        for s in ml_ret
+    )
+
+    # 4. Explicit file_path highlights CSS hunk snippets without +++ header (DiffCommentModal preview)
+    css_snippet = "@@ -1,2 +1,2 @@\n+#diff-view {\n+    color: #a78bfa;"
+    css_rendered, _ = render_diff_with_hunks(css_snippet, file_path="styles.tcss")
+    assert len(css_rendered.spans) > 4
+    assert "color" in css_rendered.plain
+
+    # 5. Plain text and oversized line fallbacks render cleanly without crashing
+    plain_diff = "diff --git a/notes.txt b/notes.txt\n--- a/notes.txt\n+++ b/notes.txt\n@@ -1 +1 @@\n-old\n+new"
+    plain_rendered, _ = render_diff_with_hunks(plain_diff)
+    assert "-old" in plain_rendered.plain and "+new" in plain_rendered.plain
+
+    huge_line = "x = " + ("a" * 4500)
+    huge_diff = f"diff --git a/big.py b/big.py\n--- a/big.py\n+++ b/big.py\n@@ -0,0 +1,1 @@\n+{huge_line}"
+    huge_rendered, _ = render_diff_with_hunks(huge_diff)
+    assert huge_line in huge_rendered.plain
+
+    # 6. Live Textual UI check: #diff-meta shows language and DiffCommentModal shows styled preview
+    cfg_dir = tmp_path / "cfg"
+    monkeypatch.setenv("AGWRAP_CONFIG_DIR", str(cfg_dir))
+    repo = tmp_path / "syntax_repo"
+    repo.mkdir()
+    _init_git_repo(repo)
+    demo_py = repo / "demo.py"
+    demo_py.write_text('def calc():\n    return 1\n', encoding="utf-8")
+    _git(repo, "add", "demo.py")
+    _git(repo, "commit", "-m", "init")
+    demo_py.write_text('def calc():\n    return 99  # changed\n', encoding="utf-8")
+
+    fake_claude = tmp_path / "fake_syntax_claude.py"
+    fake_claude.write_text(
+        '''
+import json
+import sys
+
+sys.stdout.write(json.dumps({
+    "type": "system",
+    "subtype": "init",
+    "session_id": "dddd1111-2222-3333-4444-555555555555",
+    "model": "claude-sonnet-5",
+    "permissionMode": "default",
+}) + "\\n")
+sys.stdout.flush()
+
+for line in sys.stdin:
+    if line.strip():
+        pass
+''',
+        encoding="utf-8",
+    )
+
+    app = AgWrapApp(
+        adapter=ADAPTERS["claude"],
+        cmd=[sys.executable, str(fake_claude)],
+        cwd=repo,
+        screensaver_enabled=False,
+    )
+    async with app.run_test(size=(128, 38)) as pilot:
+        stream = app.query_one("#agent-stream", AtmosphericRichLog)
+        diff_view = app.query_one("#diff-view", RichLog)
+        diff_meta = app.query_one("#diff-meta", Static)
+        await _wait_until(lambda: "Session dddd1111 ready" in _stream_text(stream), timeout=4.0)
+        await _wait_until(lambda: "diff --git a/demo.py" in _stream_text(diff_view), timeout=4.0)
+
+        meta_str = str(diff_meta.render())
+        assert "demo.py" in meta_str
+        assert "Python" in meta_str
+
+        diff_view.focus()
+        await pilot.press("c")
+        await _wait_until(lambda: isinstance(app.screen, DiffCommentModal), timeout=4.0)
+        preview_widget = app.screen.query_one("#comment-preview", Static)
+        from rich.text import Text as RichText
+
+        assert isinstance(preview_widget.content, RichText)
+        assert len(preview_widget.content.spans) > 0
+        await pilot.press("escape")
+        await _wait_until(lambda: not isinstance(app.screen, DiffCommentModal), timeout=4.0)
+

@@ -30,7 +30,7 @@ from agwrap.adapters import (
 )
 from agwrap.events import AskUserQuestionEvent, PermissionRequestEvent
 from agwrap.files import append_prompt_history, load_prompt_history
-from agwrap.git_diff import FileChange, RepoState
+from agwrap.git_diff import FileChange, RepoState, render_diff_with_hunks
 from agwrap.history import (
     SavedConversation,
     delete_conversation,
@@ -1602,14 +1602,15 @@ class DiffCommentModal(ModalScreen[tuple[str, str] | None]):
         self._preview_lines = preview_lines[:6]
 
     def compose(self):
-        preview = "\n".join([self._hunk_header, *self._preview_lines])
+        preview_raw = "\n".join([self._hunk_header, *self._preview_lines])
+        preview_rich, _ = render_diff_with_hunks(preview_raw, file_path=self._path)
         with Vertical(id="comment-dialog"):
             yield Static(
                 f"◈ Commentaire de review · {self._path}",
                 id="comment-title",
                 markup=False,
             )
-            yield Static(preview, id="comment-preview", markup=False)
+            yield Static(preview_rich, id="comment-preview")
             yield Input(
                 id="comment-input",
                 placeholder="Explique ce qu'il faut changer (Entrée = envoyer · Ctrl+A = ajouter au lot · Échap = annuler)…",

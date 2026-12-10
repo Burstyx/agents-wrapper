@@ -24,6 +24,7 @@ from agwrap.git_diff import (
     FileChange,
     RepoState,
     create_session_worktree,
+    detect_diff_language,
     get_file_diff,
     get_repo_state,
     list_repo_worktrees,
@@ -948,7 +949,9 @@ class AgWrapApp(App[None]):
     def _format_diff_meta_line(self, change: FileChange, hunk_count: int) -> str:
         active_cwd = str(self._active_cwd())
         hunk_label = "hunk" if hunk_count == 1 else "hunks"
-        line = f"{change.path}  ·  {hunk_count} {hunk_label}  ·  +{change.additions} -{change.deletions}"
+        lang = detect_diff_language(change.path)
+        lang_part = f"  ·  {lang}" if lang else ""
+        line = f"{change.path}{lang_part}  ·  {hunk_count} {hunk_label}  ·  +{change.additions} -{change.deletions}"
         total_queued = sum(1 for c in self._diff_comments if c["cwd"] == active_cwd)
         if total_queued > 0:
             line += f"  ·  ◈ {total_queued} review (C)"
@@ -976,6 +979,7 @@ class AgWrapApp(App[None]):
             self._current_diff_text,
             active_hunk_idx=self._current_hunk_idx,
             commented_hunks=commented,
+            file_path=change.path,
         )
         self._current_hunk_lines = hunk_lines
         meta.update(self._format_diff_meta_line(change, len(self._current_hunks)))
@@ -1056,6 +1060,7 @@ class AgWrapApp(App[None]):
             diff_text,
             active_hunk_idx=active_hunk,
             commented_hunks=commented,
+            file_path=change.path,
         )
         self._current_hunk_lines = hunk_lines
         self._current_hunk_idx = active_hunk if hunk_lines else -1
