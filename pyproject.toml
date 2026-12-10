@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "agwrap"
 version = "0.1.0"
-description = "Aesthetic terminal wrapper & diff-first workspace for background CLI coding agents"
+description = "Obsidian keyboard-first terminal wrapper for Claude Code and Antigravity CLI (agy)"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
