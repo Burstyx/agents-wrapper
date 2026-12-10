@@ -283,6 +283,7 @@ class AgWrapApp(App[None]):
         self._banner_timer: Timer | None = None
         self._poll_timer: Timer | None = None
         self._refresh_in_flight: bool = False
+        self._diff_render_seq: int = 0
         self._unmounting: bool = False
         self._matching_commands: list[AgentCommand] = []
         self._matching_files: list[str] = []
@@ -790,21 +791,34 @@ class AgWrapApp(App[None]):
             target_path = files[0].path if files else None
         self._selected_path = target_path
 
-        await file_list.clear()
+        with file_list.prevent(ListView.Highlighted):
+            clear_await = file_list.clear()
+        await clear_await
+        if self._unmounting or not self.is_running:
+            return
+
         if not files:
             await self._render_selected_diff(None)
             return
 
         selected_idx = 0
+        items: list[FileChangeItem] = []
         for idx, change in enumerate(files):
-            await file_list.append(FileChangeItem(change))
+            items.append(FileChangeItem(change))
             if change.path == target_path:
                 selected_idx = idx
 
-        file_list.index = selected_idx
+        await file_list.extend(items)
+        if self._unmounting or not self.is_running:
+            return
+
+        with file_list.prevent(ListView.Highlighted):
+            file_list.index = selected_idx
         await self._render_selected_diff(files[selected_idx])
 
     async def _render_selected_diff(self, change: FileChange | None) -> None:
+        self._diff_render_seq += 1
+        render_seq = self._diff_render_seq
         if self._unmounting or not self.is_running:
             return
         diff_metas = self.query("#diff-meta")
@@ -813,16 +827,19 @@ class AgWrapApp(App[None]):
             return
         meta = diff_metas.first(Static)
         diff_view = diff_views.first(RichLog)
-        diff_view.clear()
-        self._current_hunk_lines = []
-        self._current_hunk_idx = -1
 
         if not self._repo_state.is_git_repo:
+            diff_view.clear()
+            self._current_hunk_lines = []
+            self._current_hunk_idx = -1
             meta.update("Not a Git repository")
             diff_view.write(Text("Initialize a Git repo (`git init`) to track agent diffs.", style="#52525b"))
             return
 
         if change is None:
+            diff_view.clear()
+            self._current_hunk_lines = []
+            self._current_hunk_idx = -1
             meta.update("✓ Working tree clean")
             diff_view.write(
                 Text(
@@ -833,6 +850,15 @@ class AgWrapApp(App[None]):
             return
 
         diff_text, hunk_lines_raw = await get_file_diff(self.cwd, change)
+        if render_seq != self._diff_render_seq or self._unmounting or not self.is_running:
+            return
+        diff_metas = self.query("#diff-meta")
+        diff_views = self.query("#diff-view")
+        if not diff_metas or not diff_views:
+            return
+        meta = diff_metas.first(Static)
+        diff_view = diff_views.first(RichLog)
+
         rendered, hunk_lines = render_diff_with_hunks(diff_text)
         self._current_hunk_lines = hunk_lines
         self._current_hunk_idx = 0 if hunk_lines else -1
@@ -840,6 +866,7 @@ class AgWrapApp(App[None]):
         meta.update(
             f"{change.path}  ·  {len(hunk_lines_raw)} {hunk_label}  ·  +{change.additions} -{change.deletions}"
         )
+        diff_view.clear()
         diff_view.write(rendered)
 
     def _current_file_change(self) -> FileChange | None:

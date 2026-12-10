@@ -1735,3 +1735,117 @@ for _ in sys.stdin:
         assert load_settings()["screensaver_timeout"] == 45
 
 
+async def test_diff_view_never_duplicates_on_refresh_or_concurrent_renders(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg_dir = tmp_path / "cfg"
+    monkeypatch.setenv("AGWRAP_CONFIG_DIR", str(cfg_dir))
+
+    repo = tmp_path / "diff_dedup_ws"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / "a.py").write_text("a = 1\n", encoding="utf-8")
+    (repo / "b.py").write_text("b = 1\n", encoding="utf-8")
+    _git(repo, "add", "a.py", "b.py")
+    _git(repo, "commit", "-m", "init")
+
+    (repo / "a.py").write_text("a = 1\na2 = 2\n", encoding="utf-8")
+    (repo / "b.py").write_text("b = 1\nb2 = 2\n", encoding="utf-8")
+
+    fake_claude = tmp_path / "fake_diff_claude.py"
+    fake_claude.write_text(
+        '''
+import json
+import sys
+
+sys.stdout.write(json.dumps({
+    "type": "system",
+    "subtype": "init",
+    "session_id": "88888888-1111-2222-3333-444444444444",
+    "model": "claude-sonnet-5",
+    "permissionMode": "default",
+}) + "\\n")
+sys.stdout.flush()
+for _ in sys.stdin:
+    pass
+''',
+        encoding="utf-8",
+    )
+
+    app = AgWrapApp(
+        adapter=ADAPTERS["claude"],
+        cmd=[sys.executable, str(fake_claude)],
+        cwd=repo,
+        screensaver_enabled=False,
+    )
+
+    async with app.run_test(size=(128, 36)) as pilot:
+        stream = app.query_one("#agent-stream", AtmosphericRichLog)
+        file_list = app.query_one("#file-list", ListView)
+        diff_view = app.query_one("#diff-view", RichLog)
+        await _wait_until(lambda: "Session 88888888 ready" in _stream_text(stream), timeout=4.0)
+        await _wait_until(lambda: "diff --git a/a.py b/a.py" in _stream_text(diff_view), timeout=4.0)
+        assert _stream_text(diff_view).count("diff --git a/a.py b/a.py") == 1
+
+        # Refresh after modifying selected a.py must display its diff exactly once
+        (repo / "a.py").write_text("a = 1\na2 = 2\na3 = 3\n", encoding="utf-8")
+        await app.refresh_git_state(force=True)
+        await pilot.pause(0.2)
+        text = _stream_text(diff_view)
+        assert text.count("diff --git a/a.py b/a.py") == 1
+        assert text.count("+a3 = 3") == 1
+
+        # Navigate to b.py, modify b.py, refresh -> b.py stays selected & rendered once
+        file_list.focus()
+        await pilot.press("down")
+        await _wait_until(lambda: app._selected_path == "b.py", timeout=4.0)
+        await _wait_until(lambda: "diff --git a/b.py b/b.py" in _stream_text(diff_view), timeout=4.0)
+
+        (repo / "b.py").write_text("b = 1\nb2 = 2\nb3 = 3\n", encoding="utf-8")
+        await app.refresh_git_state(force=True)
+        await pilot.pause(0.2)
+        text = _stream_text(diff_view)
+        assert app._selected_path == "b.py"
+        assert text.count("diff --git a/b.py b/b.py") == 1
+        assert text.count("+b3 = 3") == 1
+
+        file_a = next(f for f in app._repo_state.files if f.path == "a.py")
+        file_b = next(f for f in app._repo_state.files if f.path == "b.py")
+
+        # Concurrent _render_selected_diff calls on the same file never duplicate content
+        await asyncio.gather(
+            app._render_selected_diff(file_a),
+            app._render_selected_diff(file_a),
+        )
+        await pilot.pause()
+        text = _stream_text(diff_view)
+        assert text.count("diff --git a/a.py b/a.py") == 1
+
+        # Out-of-order async completion discards stale slow diff cleanly
+        real_get_file_diff = get_file_diff
+
+        async def _slow_a_diff(cwd: Path, change):
+            if change.path == "a.py":
+                await asyncio.sleep(0.12)
+            return await real_get_file_diff(cwd, change)
+
+        monkeypatch.setattr("agwrap.ui.app.get_file_diff", _slow_a_diff)
+
+        t_a = asyncio.create_task(app._render_selected_diff(file_a))
+        await asyncio.sleep(0.02)
+        await app._render_selected_diff(file_b)
+        await t_a
+        await pilot.pause()
+        text = _stream_text(diff_view)
+        assert text.count("diff --git a/b.py b/b.py") == 1
+        assert "diff --git a/a.py b/a.py" not in text
+
+        # Slow render superseded by clean-tree (None) cannot overwrite the empty state
+        t_a2 = asyncio.create_task(app._render_selected_diff(file_a))
+        await asyncio.sleep(0.02)
+        await app._render_selected_diff(None)
+        await t_a2
+        await pilot.pause()
+        text = _stream_text(diff_view)
+        assert "No modified or untracked files." in text
+        assert "diff --git a/a.py b/a.py" not in text
