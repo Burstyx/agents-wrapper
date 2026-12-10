@@ -68,6 +68,21 @@ class RepoState:
         return sum(f.deletions for f in self.files)
 
 
+@dataclass(frozen=True)
+class GitPublishInfo:
+    """Snapshot of Git branch, remote/upstream, and ahead/behind counts for shipping."""
+
+    is_git_repo: bool
+    root: Path | None
+    branch: str
+    detached: bool
+    unborn: bool
+    remote: str | None
+    upstream: str | None
+    ahead: int
+    behind: int
+
+
 def parse_hunks(diff_text: str, *, default_section: str = "unstaged") -> list[DiffHunk]:
     """Parse unified diff hunks from diff text, preserving section and file headers."""
     hunks: list[DiffHunk] = []
@@ -145,11 +160,18 @@ def parse_hunks(diff_text: str, *, default_section: str = "unstaged") -> list[Di
     return hunks
 
 
-async def _run_git(cwd: Path, *args: str) -> tuple[int, str, str]:
+async def _run_git(
+    cwd: Path,
+    *args: str,
+    env: dict[str, str] | None = None,
+    stdin_devnull: bool = False,
+) -> tuple[int, str, str]:
     proc = await asyncio.create_subprocess_exec(
         "git",
         *args,
         cwd=cwd,
+        env=env,
+        stdin=asyncio.subprocess.DEVNULL if stdin_devnull else None,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
@@ -597,6 +619,186 @@ async def merge_worktree_branch(repo_root: Path, branch: str) -> tuple[bool, str
         msg = out.strip().splitlines()[-1] if out.strip() else f"Merged {clean_branch}"
         return True, f"Merge OK · {msg}"
     return False, err.strip() or out.strip() or f"Conflit lors du merge de {clean_branch}"
+
+
+async def get_publish_info(cwd: Path) -> GitPublishInfo:
+    """Inspect current Git branch, remote/upstream, and ahead/behind commit counts."""
+    rc, top_out, _ = await _run_git(cwd, "rev-parse", "--show-toplevel")
+    if rc != 0 or not top_out.strip():
+        return GitPublishInfo(
+            is_git_repo=False,
+            root=None,
+            branch="no-git",
+            detached=False,
+            unborn=True,
+            remote=None,
+            upstream=None,
+            ahead=0,
+            behind=0,
+        )
+
+    root = Path(top_out.strip()).resolve()
+    has_head = await _has_head(root)
+    unborn = not has_head
+
+    b_rc, b_out, _ = await _run_git(root, "branch", "--show-current")
+    cur_branch = b_out.strip() if b_rc == 0 else ""
+    if not cur_branch and unborn:
+        s_rc, s_out, _ = await _run_git(root, "symbolic-ref", "--short", "HEAD")
+        if s_rc == 0:
+            cur_branch = s_out.strip()
+    detached = bool(has_head and not cur_branch)
+    branch = cur_branch or ("HEAD (detached)" if has_head else "main")
+
+    upstream: str | None = None
+    remote: str | None = None
+    ahead = 0
+    behind = 0
+
+    up_rc, up_out, _ = await _run_git(
+        root, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"
+    )
+    if up_rc == 0 and up_out.strip():
+        upstream = up_out.strip()
+        remote = upstream.split("/", 1)[0]
+        ab_rc, ab_out, _ = await _run_git(
+            root, "rev-list", "--left-right", "--count", "@{u}...HEAD"
+        )
+        if ab_rc == 0 and ab_out.strip():
+            parts = ab_out.strip().split()
+            if len(parts) == 2:
+                if parts[0].isdigit():
+                    behind = int(parts[0])
+                if parts[1].isdigit():
+                    ahead = int(parts[1])
+    else:
+        r_rc, r_out, _ = await _run_git(root, "remote")
+        if r_rc == 0 and r_out.strip():
+            remotes = [ln.strip() for ln in r_out.splitlines() if ln.strip()]
+            remote = "origin" if "origin" in remotes else (remotes[0] if remotes else None)
+        if has_head:
+            c_rc, c_out, _ = await _run_git(
+                root, "rev-list", "--count", "HEAD", "--not", "--remotes"
+            )
+            if c_rc == 0 and c_out.strip().isdigit():
+                ahead = int(c_out.strip())
+
+    return GitPublishInfo(
+        is_git_repo=True,
+        root=root,
+        branch=branch,
+        detached=detached,
+        unborn=unborn,
+        remote=remote,
+        upstream=upstream,
+        ahead=ahead,
+        behind=behind,
+    )
+
+
+async def stage_all_changes(cwd: Path) -> tuple[bool, str]:
+    """Stage all modified, deleted, and untracked files in the repository."""
+    root = await _resolve_root(cwd)
+    rc, _, err = await _run_git(root, "add", "-A")
+    if rc == 0:
+        return True, "Tous les changements stagés"
+    return False, err.strip() or "Échec git add -A"
+
+
+async def commit_changes(
+    cwd: Path,
+    message: str,
+    *,
+    stage_all: bool = False,
+) -> tuple[bool, str, str | None]:
+    """Commit staged (or all) changes in the Git repository."""
+    clean_msg = message.strip()
+    if not clean_msg:
+        return False, "Message de commit vide.", None
+    root = await _resolve_root(cwd)
+    if stage_all:
+        ok_stage, stage_msg = await stage_all_changes(root)
+        if not ok_stage:
+            return False, stage_msg, None
+
+    if await _has_head(root):
+        rc_q, _, _ = await _run_git(root, "diff", "--cached", "--quiet")
+        if rc_q == 0:
+            return False, "Aucun changement stagé à commiter.", None
+    else:
+        _, st_out, _ = await _run_git(root, "status", "--porcelain=v1")
+        has_staged = any(
+            len(line) >= 2 and line[0] not in (" ", "?") for line in st_out.splitlines()
+        )
+        if not has_staged:
+            return False, "Aucun changement stagé à commiter.", None
+
+    rc, out, err = await _run_git(root, "commit", "-m", clean_msg)
+    if rc != 0:
+        return False, err.strip() or out.strip() or "Échec du commit Git.", None
+
+    s_rc, sha_out, _ = await _run_git(root, "rev-parse", "--short", "HEAD")
+    sha = sha_out.strip() if s_rc == 0 and sha_out.strip() else None
+    first_line = clean_msg.splitlines()[0]
+    prefix = f"Commit {sha} créé" if sha else "Commit créé"
+    return True, f"{prefix} : {first_line}", sha
+
+
+async def push_branch(
+    cwd: Path,
+    *,
+    set_upstream_if_missing: bool = True,
+) -> tuple[bool, str]:
+    """Push current branch non-interactively to its upstream or primary remote."""
+    info = await get_publish_info(cwd)
+    if not info.is_git_repo or info.root is None:
+        return False, "Pas dans un dépôt Git."
+    if info.detached:
+        return False, "HEAD détaché : bascule sur une branche avant de pusher."
+    if info.unborn:
+        return False, "Aucun commit à pusher."
+    if info.upstream is None and not info.remote:
+        return False, "Aucun remote Git configuré (git remote add origin <url>)."
+
+    if info.upstream:
+        args = ["push"]
+    elif set_upstream_if_missing and info.remote and info.branch:
+        args = ["push", "-u", info.remote, info.branch]
+    else:
+        args = ["push"]
+
+    push_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    rc, out, err = await _run_git(info.root, *args, env=push_env, stdin_devnull=True)
+    target = info.upstream or f"{info.remote}/{info.branch}"
+    if rc == 0:
+        combined = out + "\n" + err
+        if "Everything up-to-date" in combined:
+            return True, f"Déjà à jour sur {target}"
+        return True, f"Push réussi → {target}"
+    return False, err.strip() or out.strip() or f"Échec du push vers {target}"
+
+
+async def commit_and_push(
+    cwd: Path,
+    message: str,
+    *,
+    stage_all: bool = False,
+    push: bool = True,
+) -> tuple[bool, str]:
+    """Optionally stage and commit changes, then push to the remote branch."""
+    if message.strip():
+        ok_c, c_msg, _ = await commit_changes(cwd, message, stage_all=stage_all)
+        if not ok_c:
+            return False, c_msg
+        if not push:
+            return True, c_msg
+        ok_p, p_msg = await push_branch(cwd)
+        if not ok_p:
+            return False, f"{c_msg} · ⚠ Push échoué : {p_msg}"
+        return True, f"{c_msg} · {p_msg}"
+    if push:
+        return await push_branch(cwd)
+    return False, "Message de commit requis."
 
 
 _DIFF_SYNTAX_STYLE = get_style_by_name("monokai")

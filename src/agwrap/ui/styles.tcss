@@ -278,7 +278,7 @@ ConfirmRevertModal, PermissionModal, PermissionModeModal, ResumeConversationModa
     margin-bottom: 1;
 }
 
-#launcher-dialog, #mode-dialog, #sessions-dialog, #question-dialog, #comment-dialog {
+#launcher-dialog, #mode-dialog, #sessions-dialog, #question-dialog, #comment-dialog, #ship-dialog {
     width: 74;
     max-width: 92%;
     height: auto;
@@ -296,7 +296,7 @@ ConfirmRevertModal, PermissionModal, PermissionModeModal, ResumeConversationModa
     border: round #5b4b8a;
 }
 
-#launcher-title, #mode-title, #resume-title, #sessions-title, #question-title, #comment-title {
+#launcher-title, #mode-title, #resume-title, #sessions-title, #question-title, #comment-title, #ship-title {
     text-style: bold;
     color: #c4b5fd;
     margin-bottom: 0;
@@ -320,6 +320,30 @@ ConfirmRevertModal, PermissionModal, PermissionModeModal, ResumeConversationModa
     margin: 1 0;
     max-height: 9;
     overflow-y: auto;
+}
+
+#ship-summary {
+    background: transparent;
+    color: #a1a1aa;
+    border: round #27272a;
+    padding: 0 1;
+    margin: 1 0;
+    max-height: 10;
+    overflow-y: auto;
+}
+
+#ship-options {
+    background: transparent;
+    color: #d4d4d8;
+    padding: 0 1;
+    margin-bottom: 1;
+}
+
+#ship-action-line {
+    background: transparent;
+    color: #a1a1aa;
+    padding: 0 1;
+    margin-bottom: 1;
 }
 
 #launcher-list, #mode-list, #sessions-modal-list, #question-list {
@@ -371,7 +395,7 @@ LauncherItem, PermissionModeItem, ResumeConversationItem, SessionModalItem, _Que
     display: none;
 }
 
-#comment-input {
+#comment-input, #ship-message {
     width: 1fr;
     background: transparent;
     color: #f4f4f5;

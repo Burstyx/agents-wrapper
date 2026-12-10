@@ -17,12 +17,16 @@ from agwrap.adapters import ADAPTERS, detect_installed_adapters, resolve_adapter
 from agwrap.cli import build_parser
 from agwrap.files import fuzzy_match_files, load_prompt_history, load_settings
 from agwrap.git_diff import (
+    commit_and_push,
+    commit_changes,
     create_session_worktree,
     detect_diff_language,
     get_file_diff,
+    get_publish_info,
     get_repo_state,
     merge_worktree_branch,
     parse_hunks,
+    push_branch,
     remove_session_worktree,
     render_diff_with_hunks,
     revert_file,
@@ -68,6 +72,7 @@ from agwrap.ui.widgets import (
     ResumeConversationModal,
     SessionModalItem,
     SessionsModal,
+    ShipDiffModal,
     StatusBanner,
     ThinkingPanel,
     ToolOutputsModal,
@@ -2656,4 +2661,199 @@ for line in sys.stdin:
         assert len(preview_widget.content.spans) > 0
         await pilot.press("escape")
         await _wait_until(lambda: not isinstance(app.screen, DiffCommentModal), timeout=4.0)
+
+
+async def test_diff_validate_commit_and_push_direct_and_agent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bare = tmp_path / "origin.git"
+    bare.mkdir()
+    _git(bare, "init", "--bare")
+
+    repo = tmp_path / "work_repo"
+    repo.mkdir()
+    _init_git_repo(repo)
+    app_py = repo / "app.py"
+    app_py.write_text("VALUE = 1\n", encoding="utf-8")
+    _git(repo, "add", "app.py")
+    _git(repo, "commit", "-m", "chore: initial")
+    init_branch = _git(repo, "branch", "--show-current").strip()
+    _git(repo, "remote", "add", "origin", str(bare))
+    _git(repo, "push", "-u", "origin", init_branch)
+
+    info0 = await get_publish_info(repo)
+    assert info0.is_git_repo
+    assert info0.branch == init_branch
+    assert info0.upstream == f"origin/{init_branch}"
+    assert info0.ahead == 0
+
+    app_py.write_text("VALUE = 2\n", encoding="utf-8")
+    ok_c, c_msg, sha = await commit_changes(repo, "feat: bump value", stage_all=True)
+    assert ok_c and sha
+    assert "feat: bump value" in c_msg
+    assert (await get_publish_info(repo)).ahead == 1
+
+    ok_p, p_msg = await push_branch(repo)
+    assert ok_p, p_msg
+    assert (await get_publish_info(repo)).ahead == 0
+    assert _git(bare, "log", "-1", "--pretty=%s", init_branch).strip() == "feat: bump value"
+
+    # Branch without upstream auto-publishes via push -u origin <branch>
+    _git(repo, "checkout", "-b", "feat/ship-test")
+    app_py.write_text("VALUE = 3\n", encoding="utf-8")
+    ok_b_c, _, _ = await commit_changes(repo, "feat: branch commit", stage_all=True)
+    assert ok_b_c
+    b_info = await get_publish_info(repo)
+    assert b_info.upstream is None and b_info.remote == "origin" and b_info.ahead == 1
+    ok_b_p, _ = await push_branch(repo)
+    assert ok_b_p
+    b_info_after = await get_publish_info(repo)
+    assert b_info_after.upstream == "origin/feat/ship-test" and b_info_after.ahead == 0
+    _git(repo, "checkout", init_branch)
+
+    # commit_and_push reports commit success alongside push failure cleanly
+    bad_repo = tmp_path / "bad_push_repo"
+    bad_repo.mkdir()
+    _init_git_repo(bad_repo)
+    (bad_repo / "x.py").write_text("X = 1\n", encoding="utf-8")
+    _git(bad_repo, "add", "x.py")
+    _git(bad_repo, "commit", "-m", "init")
+    _git(bad_repo, "remote", "add", "origin", str(tmp_path / "does_not_exist.git"))
+    (bad_repo / "x.py").write_text("X = 2\n", encoding="utf-8")
+    ok_bad, bad_msg = await commit_and_push(
+        bad_repo, "feat: keep local commit", stage_all=True, push=True
+    )
+    assert not ok_bad
+    assert "Push échoué" in bad_msg
+    assert _git(bad_repo, "log", "-1", "--pretty=%s").strip() == "feat: keep local commit"
+
+    # Live Textual E2E: P in diff (direct + mark_done), P empty (agent), :commit + :push clean
+    cfg_dir = tmp_path / "cfg"
+    monkeypatch.setenv("AGWRAP_CONFIG_DIR", str(cfg_dir))
+    prompts_log = tmp_path / "ship_prompts.json"
+    fake_claude = tmp_path / "fake_ship_claude.py"
+    fake_claude.write_text(
+        f'''
+import json
+import sys
+from pathlib import Path
+
+LOG = Path({str(prompts_log)!r})
+captured = []
+
+sys.stdout.write(json.dumps({{
+    "type": "system",
+    "subtype": "init",
+    "session_id": "eeee1111-2222-3333-4444-555555555555",
+    "model": "claude-sonnet-5",
+    "permissionMode": "default",
+}}) + "\\n")
+sys.stdout.flush()
+
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    if msg.get("type") == "user":
+        captured.append(msg["message"]["content"][0]["text"])
+        LOG.write_text(json.dumps(captured), encoding="utf-8")
+        sys.stdout.write(json.dumps({{
+            "type": "result",
+            "subtype": "success",
+            "is_error": False,
+            "duration_ms": 40,
+            "num_turns": 1,
+            "result": "Validated and pushed.",
+        }}) + "\\n")
+        sys.stdout.flush()
+''',
+        encoding="utf-8",
+    )
+
+    app_py.write_text("VALUE = 10\n", encoding="utf-8")
+    app = AgWrapApp(
+        adapter=ADAPTERS["claude"],
+        cmd=[sys.executable, str(fake_claude)],
+        cwd=repo,
+        screensaver_enabled=False,
+    )
+    async with app.run_test(size=(128, 38)) as pilot:
+        stream = app.query_one("#agent-stream", AtmosphericRichLog)
+        diff_view = app.query_one("#diff-view", RichLog)
+        cmd_input = app.query_one("#command-input", CommandInput)
+        await _wait_until(lambda: "Session eeee1111 ready" in _stream_text(stream), timeout=4.0)
+        await _wait_until(lambda: "diff --git a/app.py" in _stream_text(diff_view), timeout=4.0)
+
+        # Open ShipDiffModal directly via P inside diff view
+        diff_view.focus()
+        await pilot.press("P")
+        await _wait_until(lambda: isinstance(app.screen, ShipDiffModal), timeout=4.0)
+        assert len(app.screen.query("Button")) == 0
+
+        # Toggle push OFF then ON with Tab, toggle Done with Ctrl+Y, fill message and submit
+        opts_widget = app.screen.query_one("#ship-options", Static)
+        await pilot.press("tab")
+        assert "OFF" in str(opts_widget.render())
+        await pilot.press("tab")
+        assert "ON" in str(opts_widget.render())
+        await pilot.press("ctrl+y")
+        assert "✓ marquer terminée" in str(opts_widget.render())
+
+        app.screen.query_one("#ship-message", Input).value = "feat: ship directly from diff"
+        await pilot.press("enter")
+        await _wait_until(lambda: not isinstance(app.screen, ShipDiffModal), timeout=4.0)
+
+        await _wait_until(
+            lambda: _git(bare, "log", "-1", "--pretty=%s", init_branch).strip()
+            == "feat: ship directly from diff",
+            timeout=4.0,
+        )
+        await _wait_until(
+            lambda: app.active_session is not None and app.active_session.done is True,
+            timeout=4.0,
+        )
+        await _wait_until(lambda: len(app._repo_state.files) == 0, timeout=4.0)
+
+        # Dirty diff + P + empty Enter -> delegates validation/commit/push to agent
+        app_py.write_text("VALUE = 20\n", encoding="utf-8")
+        await app.refresh_git_state(force=True)
+        await _wait_until(lambda: "VALUE = 20" in _stream_text(diff_view), timeout=4.0)
+
+        diff_view.focus()
+        await pilot.press("P")
+        await _wait_until(lambda: isinstance(app.screen, ShipDiffModal), timeout=4.0)
+        await pilot.press("enter")
+        await _wait_until(lambda: not isinstance(app.screen, ShipDiffModal), timeout=4.0)
+
+        await _wait_until(lambda: prompts_log.exists(), timeout=4.0)
+        sent_prompts = json.loads(prompts_log.read_text(encoding="utf-8"))
+        assert "Je valide tes modifications" in sent_prompts[-1]
+        assert "pousse" in sent_prompts[-1].lower()
+
+        # :commit <msg> makes local commit only; :push with clean repo ahead=1 opens clean push modal
+        cmd_input.focus()
+        cmd_input.value = ":commit feat: local only"
+        await pilot.press("enter")
+        await _wait_until(
+            lambda: _git(repo, "log", "-1", "--pretty=%s").strip() == "feat: local only",
+            timeout=4.0,
+        )
+        assert (await get_publish_info(repo)).ahead == 1
+        await _wait_until(lambda: len(app._repo_state.files) == 0, timeout=4.0)
+
+        cmd_input.focus()
+        cmd_input.value = ":push"
+        await pilot.press("enter")
+        await _wait_until(lambda: isinstance(app.screen, ShipDiffModal), timeout=4.0)
+        assert len(app.screen.query("#ship-message")) == 0
+        await pilot.press("enter")
+        await _wait_until(lambda: not isinstance(app.screen, ShipDiffModal), timeout=4.0)
+
+        await _wait_until(
+            lambda: _git(bare, "log", "-1", "--pretty=%s", init_branch).strip()
+            == "feat: local only",
+            timeout=4.0,
+        )
+        assert (await get_publish_info(repo)).ahead == 0
+
 

@@ -22,13 +22,17 @@ from agwrap.files import fuzzy_match_files, list_workspace_files, load_settings,
 from agwrap.git_diff import (
     DiffHunk,
     FileChange,
+    GitPublishInfo,
     RepoState,
+    commit_and_push,
     create_session_worktree,
     detect_diff_language,
     get_file_diff,
+    get_publish_info,
     get_repo_state,
     list_repo_worktrees,
     merge_worktree_branch,
+    push_branch,
     remove_session_worktree,
     render_diff_with_hunks,
     revert_file,
@@ -57,6 +61,7 @@ from agwrap.ui.widgets import (
     PermissionModeModal,
     ResumeConversationModal,
     SessionsModal,
+    ShipDiffModal,
     StatusBanner,
     ThinkingPanel,
     ToolOutputsModal,
@@ -143,6 +148,7 @@ class AgWrapCommandProvider(Provider):
             ("Git: Stage / Unstage File", "Toggle stage state for selected file", app.action_stage_toggle),
             ("Git: Stage / Unstage Active Hunk", "Stage or unstage selected diff hunk (S in diff)", lambda: app.run_worker(app.action_stage_hunk(), exclusive=False)),
             ("Git: Comment Active Hunk for Agent", "Annotate active hunk and send review feedback to agent (c in diff)", app.action_comment_hunk),
+            ("Git: Validate, Commit & Push", "Approve diff and commit/push directly or via agent (P in diff / :push)", lambda: app.run_worker(app.action_open_ship_modal(), exclusive=False)),
             ("Git: Revert Selected File", "Discard edits or delete untracked file", app.action_revert_selected),
             ("Git: Worktree Status / List", "Inspect session worktree and active repo worktrees (:worktree status)", lambda: app.run_worker(app._handle_worktree_cmd("status"), exclusive=False)),
             ("Agent: Interrupt Turn", "Interrupt the active agent turn (Ctrl+X)", app.action_interrupt_agent),
@@ -307,6 +313,7 @@ class AgWrapApp(App[None]):
         self._refresh_in_flight: bool = False
         self._refresh_pending: bool = False
         self._diff_render_seq: int = 0
+        self._pending_mark_done_sessions: set[str] = set()
         self._unmounting: bool = False
         self._matching_commands: list[AgentCommand] = []
         self._matching_files: list[str] = []
@@ -372,7 +379,7 @@ class AgWrapApp(App[None]):
                         auto_scroll=False,
                     )
                     yield Static(
-                        "j/k nav · n/p hunk · s/S stage · x/X rev · c/C review · f full · Esc",
+                        "j/k nav · n/p hunk · s/S stage · x/X rev · c/C review · P push · f full · Esc",
                         id="diff-hints",
                         markup=False,
                     )
@@ -641,6 +648,13 @@ class AgWrapApp(App[None]):
             if session.id == self._active_session_id:
                 self.call_later(self.refresh_git_state, True, True)
             return
+
+        if kind == "turn_done" and session.id in self._pending_mark_done_sessions:
+            self._pending_mark_done_sessions.discard(session.id)
+            session.set_done(True)
+            self._update_banner()
+            if session.id == self._active_session_id:
+                self.call_later(self.refresh_git_state, True, True)
 
         if session.id != self._active_session_id:
             if kind == "turn_done":
@@ -1324,6 +1338,26 @@ class AgWrapApp(App[None]):
             await self._stage_current(force_stage=False)
         elif cmd == ":revert":
             await self.action_revert_selected()
+        elif cmd == ":commit":
+            if arg:
+                await self._execute_direct_ship(
+                    message=arg,
+                    stage_all=not any(f.staged for f in self._repo_state.files),
+                    push=False,
+                    mark_done=False,
+                )
+            else:
+                await self.action_open_ship_modal(default_push=False)
+        elif cmd == ":push":
+            if arg:
+                await self._execute_direct_ship(
+                    message=arg,
+                    stage_all=not any(f.staged for f in self._repo_state.files),
+                    push=True,
+                    mark_done=False,
+                )
+            else:
+                await self.action_open_ship_modal(default_push=True)
         elif cmd == ":restart":
             await self.action_restart_agent()
         elif cmd == ":stop":
@@ -1426,6 +1460,11 @@ class AgWrapApp(App[None]):
         self, _event: DiffExplorerPane.SendCommentsRequested
     ) -> None:
         await self.action_send_diff_comments()
+
+    async def on_diff_explorer_pane_ship_requested(
+        self, _event: DiffExplorerPane.ShipRequested
+    ) -> None:
+        await self.action_open_ship_modal(default_push=True)
 
     async def on_diff_explorer_pane_refresh_requested(
         self, _event: DiffExplorerPane.RefreshRequested
@@ -2075,6 +2114,183 @@ class AgWrapApp(App[None]):
 
         self._diff_comments = [c for c in self._diff_comments if c["cwd"] != active_cwd_str]
         self._redraw_current_diff_view()
+        await sess.send_user_input(prompt)
+        if not self._unmounting:
+            self.query_one("#command-input", CommandInput).focus()
+
+    async def action_open_ship_modal(self, *, default_push: bool = True) -> None:
+        if isinstance(self.screen, ShipDiffModal) or self._unmounting:
+            return
+        active_cwd = self._active_cwd()
+        state = await get_repo_state(active_cwd)
+        info = await get_publish_info(active_cwd)
+        self._repo_state = state
+
+        if not info.is_git_repo:
+            self._write_wrapper_note("Pas dans un dépôt Git.", error=True)
+            return
+        if not state.files and info.upstream is not None and info.ahead == 0:
+            self._write_wrapper_note(f"✓ Arbre propre et déjà à jour avec {info.upstream}.")
+            return
+        if not state.files and info.unborn:
+            self._write_wrapper_note("Aucun fichier modifié ni commit à pusher.")
+            return
+
+        is_wt = bool(self.active_session and self.active_session.worktree_path)
+
+        def _on_ship(result: dict[str, object] | None) -> None:
+            if result and not self._unmounting:
+                self.run_worker(
+                    self._handle_ship_result(result, state, info),
+                    exclusive=False,
+                )
+
+        self.push_screen(
+            ShipDiffModal(
+                state,
+                info,
+                has_active_session=(self.active_session is not None),
+                default_push=default_push,
+                is_worktree=is_wt,
+            ),
+            _on_ship,
+        )
+
+    async def _handle_ship_result(
+        self,
+        result: dict[str, object],
+        state: RepoState,
+        info: GitPublishInfo,
+    ) -> None:
+        mode = str(result.get("mode") or "")
+        message = str(result.get("message") or "")
+        stage_all = bool(result.get("stage_all"))
+        push = bool(result.get("push"))
+        mark_done = bool(result.get("mark_done"))
+
+        if mode == "direct":
+            await self._execute_direct_ship(
+                message=message,
+                stage_all=stage_all,
+                push=push,
+                mark_done=mark_done,
+            )
+        elif mode == "agent":
+            await self._execute_agent_ship(
+                state=state,
+                info=info,
+                stage_all=stage_all,
+                push=push,
+                mark_done=mark_done,
+                extra_instruction=message,
+            )
+
+    async def _execute_direct_ship(
+        self,
+        *,
+        message: str,
+        stage_all: bool,
+        push: bool,
+        mark_done: bool,
+    ) -> None:
+        active_cwd = self._active_cwd()
+        if message.strip() and push:
+            self._write_wrapper_note("Commit & push en cours…")
+        elif message.strip():
+            self._write_wrapper_note("Commit en cours…")
+        elif push:
+            self._write_wrapper_note("Push en cours…")
+
+        ok, msg = await commit_and_push(
+            active_cwd,
+            message,
+            stage_all=stage_all,
+            push=push,
+        )
+        self._write_wrapper_note(msg, error=not ok)
+        if ok and mark_done and self.active_session is not None:
+            self.active_session.set_done(True)
+            self._update_banner()
+        await self.refresh_git_state(force=True, from_agent=False)
+        if ok and not self._unmounting and not self._diff_open:
+            self.query_one("#command-input", CommandInput).focus()
+
+    def _build_agent_ship_prompt(
+        self,
+        *,
+        state: RepoState,
+        info: GitPublishInfo,
+        stage_all: bool,
+        push: bool,
+        extra_instruction: str,
+    ) -> str:
+        target = info.upstream or (f"{info.remote}/{info.branch}" if info.remote else info.branch)
+        if not state.files:
+            lines = [
+                "Je valide le travail actuel : l'arbre de travail est propre.",
+                f"Merci de pusher les commits locaux sur la branche `{info.branch}` vers `{target}`.",
+            ]
+            if not info.upstream and info.remote:
+                lines.append(f"Utilise `git push -u {info.remote} {info.branch}` car l'upstream n'est pas encore configuré.")
+        else:
+            scope_note = (
+                "Stage les fichiers pertinents modifiés/ajoutés puis crée un commit clair (Conventional Commits)."
+                if stage_all
+                else "Commite uniquement les changements déjà stagés (`git diff --cached`) avec un message clair (Conventional Commits)."
+            )
+            push_note = (
+                (
+                    f"Ensuite, pousse la branche `{info.branch}` vers `{target}`"
+                    + (
+                        f" (`git push -u {info.remote} {info.branch}`)."
+                        if (not info.upstream and info.remote)
+                        else "."
+                    )
+                )
+                if push
+                else "Ne pousse pas encore sur le remote (commit local uniquement)."
+            )
+            lines = [
+                "Je valide tes modifications dans le diff.",
+                f"Branche : `{info.branch}` · Cible : `{target}`",
+                scope_note,
+                push_note,
+                "",
+                "Fichiers concernés :",
+            ]
+            for fc in state.files[:15]:
+                lines.append(f"- {fc.status} {fc.path} (+{fc.additions} -{fc.deletions})")
+            if len(state.files) > 15:
+                lines.append(f"- … (+{len(state.files) - 15} autres)")
+        if extra_instruction.strip():
+            lines.append(f"\nConsigne supplémentaire : {extra_instruction.strip()}")
+        return "\n".join(lines)
+
+    async def _execute_agent_ship(
+        self,
+        *,
+        state: RepoState,
+        info: GitPublishInfo,
+        stage_all: bool,
+        push: bool,
+        mark_done: bool,
+        extra_instruction: str,
+    ) -> None:
+        sess = self.active_session
+        if sess is None:
+            self._write_wrapper_note("Aucune session active pour valider via agent.", error=True)
+            return
+        prompt = self._build_agent_ship_prompt(
+            state=state,
+            info=info,
+            stage_all=stage_all,
+            push=push,
+            extra_instruction=extra_instruction,
+        )
+        if self._diff_fullscreen:
+            self._apply_diff_state(open=True, fullscreen=False)
+        if mark_done:
+            self._pending_mark_done_sessions.add(sess.id)
         await sess.send_user_input(prompt)
         if not self._unmounting:
             self.query_one("#command-input", CommandInput).focus()

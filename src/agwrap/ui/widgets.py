@@ -30,7 +30,7 @@ from agwrap.adapters import (
 )
 from agwrap.events import AskUserQuestionEvent, PermissionRequestEvent
 from agwrap.files import append_prompt_history, load_prompt_history
-from agwrap.git_diff import FileChange, RepoState, render_diff_with_hunks
+from agwrap.git_diff import FileChange, GitPublishInfo, RepoState, render_diff_with_hunks
 from agwrap.history import (
     SavedConversation,
     delete_conversation,
@@ -709,6 +709,7 @@ class DiffExplorerPane(Vertical):
         Binding("X", "revert_hunk", "Revert Hunk", show=False),
         Binding("c", "comment_hunk", "Comment", show=False),
         Binding("C", "send_comments", "Send Comments", show=False),
+        Binding("P", "ship_changes", "Commit/Push", show=False),
         Binding("n", "next_hunk", "Next Hunk"),
         Binding("p", "prev_hunk", "Prev Hunk"),
         Binding("f", "toggle_fullscreen", "Fullscreen"),
@@ -732,6 +733,9 @@ class DiffExplorerPane(Vertical):
         pass
 
     class SendCommentsRequested(Message):
+        pass
+
+    class ShipRequested(Message):
         pass
 
     class RefreshRequested(Message):
@@ -796,6 +800,9 @@ class DiffExplorerPane(Vertical):
 
     def action_send_comments(self) -> None:
         self.post_message(self.SendCommentsRequested())
+
+    def action_ship_changes(self) -> None:
+        self.post_message(self.ShipRequested())
 
     def action_refresh_diffs(self) -> None:
         self.post_message(self.RefreshRequested())
@@ -1634,6 +1641,265 @@ class DiffCommentModal(ModalScreen[tuple[str, str] | None]):
         text = self.query_one("#comment-input", Input).value.strip()
         if text:
             self.dismiss(("queue", text))
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
+class ShipDiffModal(ModalScreen[dict[str, object] | None]):
+    """100% keyboard-first modal to validate agent diffs and commit/push directly or via agent."""
+
+    BINDINGS = [
+        Binding("ctrl+g", "ship_via_agent", "Agent", show=False, priority=True),
+        Binding("ctrl+f", "toggle_scope", "Scope", show=False, priority=True),
+        Binding("tab", "toggle_push", "Push", show=False, priority=True),
+        Binding("ctrl+y", "toggle_mark_done", "Done", show=False, priority=True),
+        Binding("escape", "cancel", "Cancel", show=False),
+    ]
+
+    def __init__(
+        self,
+        repo_state: RepoState,
+        publish_info: GitPublishInfo,
+        *,
+        has_active_session: bool = True,
+        default_push: bool = True,
+        is_worktree: bool = False,
+    ) -> None:
+        super().__init__()
+        self._repo_state = repo_state
+        self._publish_info = publish_info
+        self._has_active_session = has_active_session
+        self._is_worktree = is_worktree
+        self._has_changes = len(repo_state.files) > 0
+        self._staged_count = sum(1 for f in repo_state.files if f.staged)
+        self._unstaged_count = sum(1 for f in repo_state.files if f.unstaged or f.untracked)
+        self._stage_all = self._staged_count == 0
+        self._can_toggle_scope = self._staged_count > 0 and self._unstaged_count > 0
+        self._can_push = (not publish_info.detached) and (
+            publish_info.upstream is not None or publish_info.remote is not None
+        )
+        self._do_push = (True if not self._has_changes else default_push) and self._can_push
+        self._mark_done = False
+
+    def _build_summary_text(self) -> Text:
+        info = self._publish_info
+        txt = Text(no_wrap=False)
+        txt.append("Branche : ", style="#71717a")
+        txt.append(info.branch, style="bold #c4b5fd")
+        if self._is_worktree:
+            txt.append(" [worktree]", style="#a78bfa")
+        txt.append("  →  ", style="#52525b")
+        if info.detached:
+            txt.append("HEAD détaché (push indisponible)", style="#fbbf24")
+        elif info.upstream:
+            txt.append(info.upstream, style="#4ade80")
+        elif info.remote:
+            txt.append(f"nouveau upstream {info.remote}/{info.branch}", style="#fbbf24")
+        else:
+            txt.append("aucun remote configuré", style="#f87171")
+
+        if info.ahead or info.behind:
+            txt.append("  ·  ", style="#52525b")
+            if info.ahead:
+                txt.append(f"↑{info.ahead}", style="bold #4ade80")
+            if info.behind:
+                if info.ahead:
+                    txt.append(" ", style="#52525b")
+                txt.append(f"↓{info.behind}", style="bold #fbbf24")
+
+        if self._has_changes:
+            files = self._repo_state.files
+            txt.append(
+                f"\n{len(files)} fichier(s) modifié(s) · +{self._repo_state.total_additions} -{self._repo_state.total_deletions}",
+                style="#e4e4e7",
+            )
+            txt.append(
+                f"  ({self._staged_count} stagé(s), {self._unstaged_count} non stagé(s))",
+                style="#71717a",
+            )
+            for fc in files[:5]:
+                txt.append(f"\n  {fc.status} {fc.path}", style="#a1a1aa")
+            if len(files) > 5:
+                txt.append(f"\n  … (+{len(files) - 5} autres)", style="#71717a")
+        else:
+            txt.append(
+                "\n✓ Arbre de travail propre · commits locaux prêts à pusher.",
+                style="#4ade80",
+            )
+        return txt
+
+    def _refresh_lines(self, *, error_msg: str | None = None) -> None:
+        opts = Text(no_wrap=False)
+        if self._has_changes:
+            opts.append("[Ctrl+F] Portée : ", style="#71717a")
+            if self._stage_all:
+                opts.append("tout stager (git add -A)", style="bold #e4e4e7")
+            else:
+                opts.append(f"stagés uniquement ({self._staged_count})", style="bold #c4b5fd")
+            if not self._can_toggle_scope:
+                opts.append(" (auto)", style="#52525b")
+            opts.append("   ·   ", style="#52525b")
+
+        opts.append("[Tab] Push : ", style="#71717a")
+        if not self._can_push:
+            opts.append("INDISPONIBLE", style="bold #f87171")
+        elif self._do_push:
+            opts.append("ON", style="bold #4ade80")
+        else:
+            opts.append("OFF (commit local)", style="#a1a1aa")
+
+        if self._has_active_session:
+            opts.append("   ·   [Ctrl+Y] Done : ", style="#71717a")
+            if self._mark_done:
+                opts.append("✓ marquer terminée", style="bold #a78bfa")
+            else:
+                opts.append("non", style="#71717a")
+
+        self.query_one("#ship-options", Static).update(opts)
+
+        action_txt = Text(no_wrap=False)
+        if error_msg:
+            action_txt.append(error_msg, style="bold #f87171")
+        elif not self._has_changes:
+            if self._can_push:
+                target = self._publish_info.upstream or f"{self._publish_info.remote}/{self._publish_info.branch}"
+                action_txt.append("Entrée → ", style="bold #c4b5fd")
+                action_txt.append(f"Git direct : git push → {target}", style="#4ade80")
+            else:
+                action_txt.append("Impossible de pusher (aucun remote ou HEAD détaché).", style="#f87171")
+        else:
+            msg = self.query_one("#ship-message", Input).value.strip()
+            push_verb = " + push" if self._do_push else ""
+            if msg:
+                scope_verb = "stage + commit" if self._stage_all else "commit stagés"
+                action_txt.append("Entrée → ", style="bold #4ade80")
+                action_txt.append(f"Git direct : {scope_verb}{push_verb}", style="#e4e4e7")
+                if self._has_active_session:
+                    action_txt.append("   ·   Ctrl+G → via agent", style="#a78bfa")
+            elif self._has_active_session:
+                action_txt.append("Entrée / Ctrl+G → ", style="bold #a78bfa")
+                action_txt.append(f"L'agent valide, commit{push_verb}", style="#e4e4e7")
+            else:
+                action_txt.append("Saisis un message de commit pour exécuter en Git direct.", style="#fbbf24")
+
+        self.query_one("#ship-action-line", Static).update(action_txt)
+
+    def compose(self):
+        with Vertical(id="ship-dialog"):
+            yield Static(
+                f"◈ Valider & Push · {self._publish_info.branch}",
+                id="ship-title",
+                markup=False,
+            )
+            yield Static(self._build_summary_text(), id="ship-summary")
+            yield Static("", id="ship-options")
+            if self._has_changes:
+                yield Input(
+                    id="ship-message",
+                    placeholder="Message de commit (vide + Entrée = agent auto · rempli + Entrée = Git direct)…",
+                    compact=True,
+                )
+            yield Static("", id="ship-action-line")
+            yield Static(
+                "Entrée valider · Ctrl+G via agent · Ctrl+F portée · Tab push · Ctrl+Y done · Échap",
+                classes="modal-hints",
+                markup=False,
+            )
+
+    def on_mount(self) -> None:
+        self._refresh_lines()
+        if self._has_changes:
+            self.query_one("#ship-message", Input).focus()
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id == "ship-message":
+            self._refresh_lines()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id == "ship-message":
+            self._submit_ship(force_agent=False)
+
+    def on_key(self, event: events.Key) -> None:
+        if not self._has_changes and event.key == "enter":
+            event.stop()
+            self._submit_ship(force_agent=False)
+
+    def _submit_ship(self, *, force_agent: bool) -> None:
+        msg = self.query_one("#ship-message", Input).value.strip() if self._has_changes else ""
+        if force_agent:
+            if not self._has_active_session:
+                self._refresh_lines(error_msg="✖ Aucune session agent active pour déléguer.")
+                return
+            self.dismiss(
+                {
+                    "mode": "agent",
+                    "message": msg,
+                    "stage_all": self._stage_all,
+                    "push": self._do_push,
+                    "mark_done": self._mark_done,
+                }
+            )
+            return
+
+        if not self._has_changes:
+            if not self._can_push:
+                self._refresh_lines(error_msg="✖ Impossible de pusher (aucun remote ou HEAD détaché).")
+                return
+            self.dismiss(
+                {
+                    "mode": "direct",
+                    "message": "",
+                    "stage_all": False,
+                    "push": True,
+                    "mark_done": self._mark_done,
+                }
+            )
+            return
+
+        if msg:
+            self.dismiss(
+                {
+                    "mode": "direct",
+                    "message": msg,
+                    "stage_all": self._stage_all,
+                    "push": self._do_push,
+                    "mark_done": self._mark_done,
+                }
+            )
+            return
+
+        if self._has_active_session:
+            self.dismiss(
+                {
+                    "mode": "agent",
+                    "message": "",
+                    "stage_all": self._stage_all,
+                    "push": self._do_push,
+                    "mark_done": self._mark_done,
+                }
+            )
+            return
+
+        self._refresh_lines(error_msg="✖ Saisis un message de commit (aucune session agent active).")
+
+    def action_ship_via_agent(self) -> None:
+        self._submit_ship(force_agent=True)
+
+    def action_toggle_scope(self) -> None:
+        if self._has_changes and self._can_toggle_scope:
+            self._stage_all = not self._stage_all
+            self._refresh_lines()
+
+    def action_toggle_push(self) -> None:
+        if self._has_changes and self._can_push:
+            self._do_push = not self._do_push
+            self._refresh_lines()
+
+    def action_toggle_mark_done(self) -> None:
+        if self._has_active_session:
+            self._mark_done = not self._mark_done
+            self._refresh_lines()
 
     def action_cancel(self) -> None:
         self.dismiss(None)

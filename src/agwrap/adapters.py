@@ -121,6 +121,8 @@ WRAPPER_COMMANDS: list[AgentCommand] = [
     AgentCommand(":stage", "Stage the currently selected file"),
     AgentCommand(":unstage", "Unstage the currently selected file"),
     AgentCommand(":revert", "Revert/delete the currently selected file (with confirm)"),
+    AgentCommand(":commit", "Validate diff and commit changes directly or via agent", takes_args=True, arg_hint="[message]"),
+    AgentCommand(":push", "Validate diff, commit and push changes (P in diff)", takes_args=True, arg_hint="[message]"),
     AgentCommand(":restart", "Restart the active agent process"),
     AgentCommand(":stop", "Stop the active agent process"),
     AgentCommand(":start", "Start the active agent process if stopped"),
