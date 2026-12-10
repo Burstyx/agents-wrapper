@@ -1,4 +1,4 @@
-"""Agent transport abstractions: PTY, Claude stream-json, and Antigravity (agy) stream-json."""
+"""Agent transport abstractions: Claude Code and Antigravity CLI (agy) stream-json."""
 
 from __future__ import annotations
 
@@ -7,7 +7,9 @@ import json
 import os
 import re
 import signal
+import uuid
 from abc import ABC, abstractmethod
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -15,10 +17,14 @@ from agwrap.adapters import AgentAdapter
 from agwrap.events import (
     ActivityEvent,
     AgentEvent,
+    AskUserQuestionEvent,
     AssistantMessageEvent,
+    ClarifyingQuestion,
+    ContextUsageEvent,
+    ControlAckEvent,
     NoticeEvent,
     PermissionRequestEvent,
-    RawLineEvent,
+    QuestionOption,
     SessionInitEvent,
     TextDeltaEvent,
     ThinkingBlockEvent,
@@ -27,9 +33,10 @@ from agwrap.events import (
     ToolResultEvent,
     TurnResultEvent,
 )
-from agwrap.process import PTYAgentProcess, clean_pty_text
 
-_ANSI_SGR_RE = re.compile(r"\x1b\[[0-9;]*m")
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_ANSI_ESC_RE = re.compile(r"\x1b[@-Z\\-_]")
 
 EDIT_TOOL_NAMES = {
     "edit",
@@ -45,10 +52,12 @@ EDIT_TOOL_NAMES = {
 
 AGY_SIDECAR_COMMANDS = {
     "/usage",
+    "/quota",
     "/credits",
     "/changelog",
     "/models",
     "/agents",
+    "/conversations",
     "/context",
     "/permissions",
     "/diff",
@@ -57,14 +66,18 @@ AGY_SIDECAR_COMMANDS = {
 
 
 def _strip_all_ansi(text: str) -> str:
-    return _ANSI_SGR_RE.sub("", clean_pty_text(text))
+    cleaned = _ANSI_OSC_RE.sub("", text)
+    cleaned = _ANSI_CSI_RE.sub("", cleaned)
+    cleaned = _ANSI_ESC_RE.sub("", cleaned)
+    cleaned = cleaned.replace("\r\n", "\n").replace("\r", "")
+    return cleaned.replace("\x00", "")
 
 
 def _is_edit_tool(name: str) -> bool:
     return name.strip().lower() in EDIT_TOOL_NAMES
 
 
-def _first_line_preview(raw: Any, limit: int = 120) -> str:
+def _extract_full_text(raw: Any, limit: int = 50_000) -> str:
     if raw is None:
         return ""
     if isinstance(raw, list):
@@ -72,12 +85,23 @@ def _first_line_preview(raw: Any, limit: int = 120) -> str:
         for item in raw:
             if isinstance(item, dict) and item.get("type") == "text":
                 parts.append(str(item.get("text", "")))
+            elif isinstance(item, dict):
+                parts.append(json.dumps(item, ensure_ascii=False))
             else:
                 parts.append(str(item))
-        text = " ".join(parts)
+        text = "\n".join(parts)
+    elif isinstance(raw, dict):
+        text = json.dumps(raw, indent=2, ensure_ascii=False)
     else:
         text = str(raw)
-    text = text.strip().replace("\r\n", "\n")
+    text = text.replace("\r\n", "\n").strip("\n")
+    if len(text) > limit:
+        return text[: limit - 1] + "…"
+    return text
+
+
+def _first_line_preview(raw: Any, limit: int = 120) -> str:
+    text = _extract_full_text(raw, limit=2000).strip()
     if not text:
         return ""
     first = text.splitlines()[0].strip()
@@ -87,6 +111,7 @@ def _first_line_preview(raw: Any, limit: int = 120) -> str:
 
 
 def _summarize_tool_input(name: str, params: dict[str, Any]) -> str:
+    del name
     if not isinstance(params, dict) or not params:
         return ""
     for key in (
@@ -101,7 +126,6 @@ def _summarize_tool_input(name: str, params: dict[str, Any]) -> str:
     ):
         if key in params and params[key]:
             return _first_line_preview(params[key], limit=90)
-    # Fallback to first short key=value
     for k, v in params.items():
         if v is not None and v != "":
             return f"{k}={_first_line_preview(v, limit=70)}"
@@ -120,6 +144,8 @@ def build_claude_argv(
     cmd: list[str],
     model: str | None = None,
     permission_mode: str | None = None,
+    continue_session: bool = False,
+    resume_id: str | None = None,
 ) -> list[str]:
     argv = list(cmd)
     if not _has_flag(argv, "-p", "--print"):
@@ -136,17 +162,39 @@ def build_claude_argv(
         argv.extend(["--permission-prompt-tool", "stdio"])
     if model and not _has_flag(argv, "--model"):
         argv.extend(["--model", model])
-    if permission_mode and not _has_flag(argv, "--permission-mode"):
-        argv.extend(["--permission-mode", permission_mode])
+    if permission_mode and not _has_flag(argv, "--permission-mode", "--dangerously-skip-permissions"):
+        if permission_mode == "bypassPermissions":
+            argv.extend(["--permission-mode", "bypassPermissions", "--dangerously-skip-permissions"])
+        else:
+            argv.extend(["--permission-mode", permission_mode])
+    if resume_id and not _has_flag(argv, "-r", "--resume"):
+        argv.extend(["--resume", resume_id])
+    elif continue_session and not _has_flag(argv, "-c", "--continue"):
+        argv.append("--continue")
     return argv
 
 
 def _derive_agy_base_cmd(cmd: list[str]) -> list[str]:
-    """Strip headless/streaming flags from cmd so sidecar calls work for binaries and scripts."""
+    """Strip headless/streaming/session flags so sidecar calls work for binaries and scripts."""
     base: list[str] = []
     skip_next = False
-    value_flags = {"--input-format", "--output-format", "--model", "--mode"}
-    bool_flags = {"-p", "--print", "--prompt", "--dangerously-skip-permissions"}
+    value_flags = {
+        "--input-format",
+        "--output-format",
+        "--model",
+        "--mode",
+        "--effort",
+        "--conversation",
+    }
+    bool_flags = {
+        "-p",
+        "--print",
+        "--prompt",
+        "--continue",
+        "-c",
+        "--sandbox",
+        "--dangerously-skip-permissions",
+    }
 
     for arg in cmd:
         if skip_next:
@@ -163,10 +211,28 @@ def _derive_agy_base_cmd(cmd: list[str]) -> list[str]:
     return base or list(cmd[:1])
 
 
+def normalize_agy_mode(permission_mode: str | None) -> str | None:
+    if not permission_mode:
+        return None
+    mapping = {
+        "acceptEdits": "accept-edits",
+        "accept-edits": "accept-edits",
+        "auto": "auto",
+        "plan": "plan",
+        "default": "default",
+        "bypassPermissions": "bypassPermissions",
+    }
+    return mapping.get(permission_mode, permission_mode)
+
+
 def build_agy_argv(
     cmd: list[str],
     model: str | None = None,
     permission_mode: str | None = None,
+    continue_session: bool = False,
+    resume_id: str | None = None,
+    effort: str | None = None,
+    sandbox: bool = False,
 ) -> list[str]:
     # Never pass -p / --print alongside --input-format stream-json.
     argv: list[str] = []
@@ -180,16 +246,29 @@ def build_agy_argv(
         argv.extend(["--output-format", "stream-json"])
     if model and not _has_flag(argv, "--model"):
         argv.extend(["--model", model])
-    if permission_mode and not _has_flag(argv, "--mode", "--dangerously-skip-permissions"):
-        if permission_mode == "bypassPermissions":
+    if effort and not _has_flag(argv, "--effort"):
+        argv.extend(["--effort", effort])
+    if sandbox and not _has_flag(argv, "--sandbox"):
+        argv.append("--sandbox")
+
+    norm_mode = normalize_agy_mode(permission_mode)
+    if norm_mode and norm_mode != "default" and not _has_flag(
+        argv, "--mode", "--dangerously-skip-permissions"
+    ):
+        if norm_mode == "bypassPermissions":
             argv.append("--dangerously-skip-permissions")
         else:
-            argv.extend(["--mode", permission_mode])
+            argv.extend(["--mode", norm_mode])
+
+    if resume_id and not _has_flag(argv, "--conversation"):
+        argv.extend(["--conversation", resume_id])
+    elif continue_session and not _has_flag(argv, "-c", "--continue"):
+        argv.append("--continue")
     return argv
 
 
 class AgentTransport(ABC):
-    """Abstract interface for PTY and structured NDJSON agent transports."""
+    """Abstract interface for structured NDJSON agent transports."""
 
     @property
     @abstractmethod
@@ -238,75 +317,37 @@ class AgentTransport(ABC):
         updated_permissions: list[Any] | None = None,
     ) -> None: ...
 
+    async def interrupt_turn(self) -> bool:
+        self.interrupt()
+        return True
 
-class PTYTransport(AgentTransport):
-    """Transport wrapping an interactive CLI inside a real PTY."""
+    async def set_model(self, model: str) -> bool:
+        del model
+        return False
 
-    def __init__(
-        self,
-        cmd: list[str],
-        cwd: Path,
-        on_event: Callable[[AgentEvent], None],
-        on_exit: Callable[[int], None],
-        disable_echo: bool = True,
-        env: dict[str, str] | None = None,
-    ) -> None:
-        self._on_event = on_event
-        self._proc = PTYAgentProcess(
-            cmd=cmd,
-            cwd=cwd,
-            on_output=lambda chunk: self._on_event(RawLineEvent(chunk)),
-            on_exit=on_exit,
-            disable_echo=disable_echo,
-            env=env,
-        )
+    async def set_permission_mode(self, mode: str) -> bool:
+        del mode
+        return False
 
-    @property
-    def transport_name(self) -> str:
-        return "pty"
-
-    @property
-    def is_running(self) -> bool:
-        return self._proc.is_running
-
-    @property
-    def pid(self) -> int | None:
-        return self._proc.pid
-
-    @property
-    def returncode(self) -> int | None:
-        return self._proc.returncode
-
-    @property
-    def session_id(self) -> str | None:
-        return None
-
-    async def start(self, rows: int = 36, cols: int = 100) -> None:
-        await self._proc.start(rows=rows, cols=cols)
-
-    async def stop(self, timeout: float = 2.0) -> None:
-        await self._proc.stop(timeout=timeout)
-
-    async def restart(self, rows: int = 36, cols: int = 100) -> None:
-        await self._proc.restart(rows=rows, cols=cols)
-
-    def resize(self, rows: int, cols: int) -> None:
-        self._proc.resize(rows, cols)
-
-    async def send_user_input(self, text: str) -> None:
-        self._proc.send_line(text)
-
-    def interrupt(self) -> None:
-        self._proc.interrupt()
-
-    async def respond_permission(
+    async def respond_question(
         self,
         request_id: str,
-        allow: bool,
-        updated_input: dict[str, Any] | None = None,
-        updated_permissions: list[Any] | None = None,
+        raw_input: dict[str, Any],
+        answers: dict[str, str] | None,
     ) -> None:
+        del request_id, raw_input, answers
         return None
+
+    async def restart_with_options(
+        self,
+        *,
+        model: str | None = ...,  # type: ignore[assignment]
+        permission_mode: str | None = ...,  # type: ignore[assignment]
+        resume_id: str | None = ...,  # type: ignore[assignment]
+        continue_session: bool | None = None,
+    ) -> None:
+        del model, permission_mode, resume_id, continue_session
+        await self.restart()
 
 
 class NDJSONTransport(AgentTransport, ABC):
@@ -320,6 +361,11 @@ class NDJSONTransport(AgentTransport, ABC):
         on_exit: Callable[[int], None],
         model: str | None = None,
         permission_mode: str | None = None,
+        continue_session: bool = False,
+        resume_id: str | None = None,
+        effort: str | None = None,
+        sandbox: bool = False,
+        debug_log: Path | None = None,
         env: dict[str, str] | None = None,
     ) -> None:
         self.cmd = list(cmd)
@@ -328,6 +374,11 @@ class NDJSONTransport(AgentTransport, ABC):
         self._on_exit = on_exit
         self._model = model
         self._permission_mode = permission_mode
+        self._continue_session = continue_session
+        self._resume_id = resume_id
+        self._effort = effort
+        self._sandbox = sandbox
+        self._debug_log = Path(debug_log).expanduser() if debug_log else None
         self._extra_env = dict(env) if env else {}
 
         self._proc: asyncio.subprocess.Process | None = None
@@ -366,13 +417,26 @@ class NDJSONTransport(AgentTransport, ABC):
         env.update(self._extra_env)
         return env
 
+    def _log_debug(self, direction: str, payload: str) -> None:
+        if self._debug_log is None:
+            return
+        try:
+            self._debug_log.parent.mkdir(parents=True, exist_ok=True)
+            ts = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+            with self._debug_log.open("a", encoding="utf-8") as fh:
+                fh.write(f"[{ts}] {direction} {payload}\n")
+        except Exception:
+            pass
+
     async def start(self, rows: int = 36, cols: int = 100) -> None:
+        del rows, cols
         if self.is_running:
             return
 
         self._exit_notified = False
         self._returncode = None
         argv = self._launch_argv()
+        self._log_debug("CMD", json.dumps(argv))
 
         self._proc = await asyncio.create_subprocess_exec(
             *argv,
@@ -415,10 +479,10 @@ class NDJSONTransport(AgentTransport, ABC):
         line = raw_line.decode("utf-8", errors="replace").strip()
         if not line:
             return
+        self._log_debug("<<<", line)
         try:
             obj = json.loads(line)
         except json.JSONDecodeError:
-            # Skip partial/malformed lines cleanly without crashing the stream.
             return
         if isinstance(obj, dict):
             self._handle_json(obj)
@@ -441,10 +505,12 @@ class NDJSONTransport(AgentTransport, ABC):
                     del buf[: nl + 1]
                     text = _strip_all_ansi(raw_line.decode("utf-8", errors="replace")).strip()
                     if text:
+                        self._log_debug("!!!", text)
                         self._on_event(NoticeEvent(text, is_error=False))
             if buf:
                 text = _strip_all_ansi(bytes(buf).decode("utf-8", errors="replace")).strip()
                 if text:
+                    self._log_debug("!!!", text)
                     self._on_event(NoticeEvent(text, is_error=False))
         except asyncio.CancelledError:
             raise
@@ -470,11 +536,14 @@ class NDJSONTransport(AgentTransport, ABC):
     async def _write_json(self, payload: dict[str, Any]) -> None:
         if self._proc is None or self._proc.stdin is None or not self.is_running:
             raise RuntimeError("Agent process is not running")
-        data = (json.dumps(payload) + "\n").encode("utf-8")
+        encoded = json.dumps(payload, ensure_ascii=False)
+        self._log_debug(">>>", encoded)
+        data = (encoded + "\n").encode("utf-8")
         self._proc.stdin.write(data)
         await self._proc.stdin.drain()
 
     def resize(self, rows: int, cols: int) -> None:
+        del rows, cols
         return None
 
     def interrupt(self) -> None:
@@ -551,6 +620,24 @@ class NDJSONTransport(AgentTransport, ABC):
         await self.stop()
         await self.start(rows=rows, cols=cols)
 
+    async def restart_with_options(
+        self,
+        *,
+        model: str | None = ...,  # type: ignore[assignment]
+        permission_mode: str | None = ...,  # type: ignore[assignment]
+        resume_id: str | None = ...,  # type: ignore[assignment]
+        continue_session: bool | None = None,
+    ) -> None:
+        if model is not ...:
+            self._model = model
+        if permission_mode is not ...:
+            self._permission_mode = permission_mode
+        if resume_id is not ...:
+            self._resume_id = resume_id
+        if continue_session is not None:
+            self._continue_session = continue_session
+        await self.restart()
+
 
 class ClaudeStreamTransport(NDJSONTransport):
     """Structured NDJSON transport for Claude Code (`claude -p --output-format stream-json`)."""
@@ -562,6 +649,8 @@ class ClaudeStreamTransport(NDJSONTransport):
         self._rendered_any_text_in_turn = False
         self._seen_tool_ids: set[str] = set()
         self._tool_names_by_id: dict[str, str] = {}
+        self._pending_controls: dict[str, tuple[str, str]] = {}
+        self._context_window: int | None = None
 
     @property
     def transport_name(self) -> str:
@@ -572,6 +661,8 @@ class ClaudeStreamTransport(NDJSONTransport):
             self.cmd,
             model=self._model,
             permission_mode=self._permission_mode,
+            continue_session=self._continue_session,
+            resume_id=self._resume_id,
         )
 
     def _build_env(self) -> dict[str, str]:
@@ -579,6 +670,50 @@ class ClaudeStreamTransport(NDJSONTransport):
         # Avoid nested-session detection when launched from inside Claude Code.
         env.pop("CLAUDECODE", None)
         return env
+
+    def _default_context_window(self) -> int:
+        if self._context_window is not None:
+            return self._context_window
+        model_l = (self._model or "").lower()
+        if "1m" in model_l:
+            return 1_000_000
+        return 200_000
+
+    async def _send_control_request(self, subtype: str, value: str = "", **extra: Any) -> str:
+        rid = f"ctrl_{uuid.uuid4().hex[:10]}"
+        self._pending_controls[rid] = (subtype, value)
+        req_body: dict[str, Any] = {"subtype": subtype}
+        req_body.update(extra)
+        await self._write_json(
+            {
+                "type": "control_request",
+                "request_id": rid,
+                "request": req_body,
+            }
+        )
+        return rid
+
+    async def interrupt_turn(self) -> bool:
+        if not self.is_running:
+            return False
+        await self._send_control_request("interrupt")
+        return True
+
+    async def set_model(self, model: str) -> bool:
+        if not self.is_running:
+            self._model = model
+            return False
+        await self._send_control_request("set_model", value=model, model=model)
+        self._model = model
+        return True
+
+    async def set_permission_mode(self, mode: str) -> bool:
+        if not self.is_running:
+            self._permission_mode = mode
+            return False
+        await self._send_control_request("set_permission_mode", value=mode, mode=mode)
+        self._permission_mode = mode
+        return True
 
     async def send_user_input(self, text: str) -> None:
         self._streamed_in_turn = False
@@ -626,6 +761,53 @@ class ClaudeStreamTransport(NDJSONTransport):
             }
         )
 
+    async def respond_question(
+        self,
+        request_id: str,
+        raw_input: dict[str, Any],
+        answers: dict[str, str] | None,
+    ) -> None:
+        if answers is not None:
+            updated = dict(raw_input)
+            updated["answers"] = answers
+            resp: dict[str, Any] = {
+                "behavior": "allow",
+                "updatedInput": updated,
+            }
+        else:
+            resp = {
+                "behavior": "deny",
+                "message": "User dismissed the question in agwrap",
+                "interrupt": False,
+            }
+
+        await self._write_json(
+            {
+                "type": "control_response",
+                "response": {
+                    "request_id": request_id,
+                    "subtype": "success",
+                    "response": resp,
+                },
+            }
+        )
+
+    def _emit_context_from_usage(self, usage: dict[str, Any] | None) -> None:
+        if not isinstance(usage, dict) or not usage:
+            return
+        ctx = sum(
+            int(usage[k])
+            for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+            if isinstance(usage.get(k), (int, float))
+        )
+        if ctx > 0:
+            self._on_event(
+                ContextUsageEvent(
+                    context_tokens=ctx,
+                    context_window=self._default_context_window(),
+                )
+            )
+
     def _handle_json(self, obj: dict[str, Any]) -> None:
         msg_type = obj.get("type")
 
@@ -634,6 +816,10 @@ class ClaudeStreamTransport(NDJSONTransport):
             if subtype == "init":
                 sid = str(obj.get("session_id") or "")
                 self._session_id = sid
+                if obj.get("model"):
+                    self._model = str(obj["model"])
+                if obj.get("permissionMode"):
+                    self._permission_mode = str(obj["permissionMode"])
                 self._streamed_in_turn = False
                 self._streamed_thinking_in_turn = False
                 self._rendered_any_text_in_turn = False
@@ -659,7 +845,13 @@ class ClaudeStreamTransport(NDJSONTransport):
 
         if msg_type == "stream_event":
             ev = obj.get("event") or {}
-            if ev.get("type") == "content_block_delta":
+            ev_type = ev.get("type")
+            if ev_type == "message_start":
+                msg = ev.get("message") or {}
+                self._emit_context_from_usage(msg.get("usage"))
+            elif ev_type == "message_delta":
+                self._emit_context_from_usage(ev.get("usage"))
+            elif ev_type == "content_block_delta":
                 delta = ev.get("delta") or {}
                 dtype = delta.get("type")
                 if dtype == "text_delta":
@@ -691,7 +883,6 @@ class ClaudeStreamTransport(NDJSONTransport):
                 elif btype == "text":
                     txt = str(block.get("text") or "")
                     if self._streamed_in_turn:
-                        # Text was already streamed via content_block_delta.
                         self._streamed_in_turn = False
                     elif txt:
                         self._rendered_any_text_in_turn = True
@@ -726,15 +917,32 @@ class ClaudeStreamTransport(NDJSONTransport):
                         tid = str(block.get("tool_use_id") or "")
                         tname = self._tool_names_by_id.get(tid, "tool")
                         is_err = bool(block.get("is_error"))
-                        preview = _first_line_preview(block.get("content"))
+                        raw_content = block.get("content")
                         self._on_event(
                             ToolResultEvent(
                                 tool_id=tid,
                                 name=tname,
-                                output_preview=preview,
+                                output_preview=_first_line_preview(raw_content),
+                                full_output=_extract_full_text(raw_content, limit=50_000),
                                 is_error=is_err,
                             )
                         )
+            return
+
+        if msg_type == "control_response":
+            resp = obj.get("response") or {}
+            rid = str(resp.get("request_id") or "")
+            if rid and rid in self._pending_controls:
+                subtype, val = self._pending_controls.pop(rid)
+                is_err = resp.get("subtype") == "error"
+                self._on_event(
+                    ControlAckEvent(
+                        subtype=subtype,
+                        ok=not is_err,
+                        value=val,
+                        error=str(resp.get("error")) if resp.get("error") else None,
+                    )
+                )
             return
 
         if msg_type == "control_request":
@@ -745,6 +953,39 @@ class ClaudeStreamTransport(NDJSONTransport):
                 raw_input = req.get("input")
                 if not isinstance(raw_input, dict):
                     raw_input = {}
+
+                if tname == "AskUserQuestion" and isinstance(raw_input.get("questions"), list):
+                    questions: list[ClarifyingQuestion] = []
+                    for q in raw_input["questions"]:
+                        if not isinstance(q, dict):
+                            continue
+                        opts: list[QuestionOption] = []
+                        for opt in q.get("options") or []:
+                            if isinstance(opt, dict):
+                                opts.append(
+                                    QuestionOption(
+                                        label=str(opt.get("label") or ""),
+                                        description=str(opt.get("description") or ""),
+                                    )
+                                )
+                        questions.append(
+                            ClarifyingQuestion(
+                                question=str(q.get("question") or ""),
+                                header=str(q.get("header") or ""),
+                                options=opts,
+                                multi_select=bool(q.get("multiSelect")),
+                            )
+                        )
+                    if questions:
+                        self._on_event(
+                            AskUserQuestionEvent(
+                                request_id=req_id,
+                                questions=questions,
+                                raw_input=raw_input,
+                            )
+                        )
+                        return
+
                 suggestions = req.get("permission_suggestions")
                 if not isinstance(suggestions, list):
                     suggestions = []
@@ -771,6 +1012,7 @@ class ClaudeStreamTransport(NDJSONTransport):
             duration_s = (float(dur_ms) / 1000.0) if isinstance(dur_ms, (int, float)) else None
             usage = obj.get("usage") or {}
             total_tokens: int | None = None
+            ctx_tokens: int | None = None
             if isinstance(usage, dict) and usage:
                 tok_sum = sum(
                     int(usage[k])
@@ -784,6 +1026,20 @@ class ClaudeStreamTransport(NDJSONTransport):
                 )
                 if tok_sum > 0:
                     total_tokens = tok_sum
+                ctx_sum = sum(
+                    int(usage[k])
+                    for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+                    if isinstance(usage.get(k), (int, float))
+                )
+                if ctx_sum > 0:
+                    ctx_tokens = ctx_sum
+
+            model_usage = obj.get("modelUsage")
+            if isinstance(model_usage, dict):
+                for m_info in model_usage.values():
+                    if isinstance(m_info, dict) and isinstance(m_info.get("contextWindow"), (int, float)):
+                        self._context_window = int(m_info["contextWindow"])
+                        break
 
             res_text = obj.get("result")
             fallback = (
@@ -799,6 +1055,8 @@ class ClaudeStreamTransport(NDJSONTransport):
                     num_turns=obj.get("num_turns"),
                     cost_usd=obj.get("total_cost_usd"),
                     total_tokens=total_tokens,
+                    context_tokens=ctx_tokens,
+                    context_window=self._default_context_window() if ctx_tokens else None,
                     error=str(res_text) if is_err and res_text else None,
                     fallback_text=fallback,
                 )
@@ -823,7 +1081,36 @@ class AgyStreamTransport(NDJSONTransport):
             self.cmd,
             model=self._model,
             permission_mode=self._permission_mode,
+            continue_session=self._continue_session,
+            resume_id=self._resume_id,
+            effort=self._effort,
+            sandbox=self._sandbox,
         )
+
+    async def set_model(self, model: str) -> bool:
+        self._model = model
+        if self.is_running:
+            rid = self._session_id
+            await self.restart_with_options(
+                model=model,
+                resume_id=rid,
+                continue_session=(False if rid else self._continue_session),
+            )
+            self._on_event(ControlAckEvent("set_model", ok=True, value=model))
+        return True
+
+    async def set_permission_mode(self, mode: str) -> bool:
+        norm = normalize_agy_mode(mode) or mode
+        self._permission_mode = norm
+        if self.is_running:
+            rid = self._session_id
+            await self.restart_with_options(
+                permission_mode=norm,
+                resume_id=rid,
+                continue_session=(False if rid else self._continue_session),
+            )
+            self._on_event(ControlAckEvent("set_permission_mode", ok=True, value=norm))
+        return True
 
     async def send_user_input(self, text: str) -> None:
         stripped = text.strip()
@@ -834,13 +1121,13 @@ class AgyStreamTransport(NDJSONTransport):
                 sidecar_args = [*self._base_cmd, "models"]
             elif head == "/agents":
                 sidecar_args = [*self._base_cmd, "agents"]
+            elif head in ("/usage", "/quota"):
+                sidecar_args = [*self._base_cmd, "usage"]
+            elif head == "/changelog":
+                sidecar_args = [*self._base_cmd, "changelog"]
+            elif head == "/conversations":
+                sidecar_args = [*self._base_cmd, "conversations", "list"]
             elif head == "/model":
-                if " " in stripped:
-                    self._on_event(
-                        NoticeEvent(
-                            "In stream mode, pass --model <slug> and restart to switch models. Listing available models:",
-                        )
-                    )
                 sidecar_args = [*self._base_cmd, "models"]
             else:
                 sidecar_args = [*self._base_cmd, "-p", stripped]
@@ -859,6 +1146,7 @@ class AgyStreamTransport(NDJSONTransport):
         )
 
     async def _run_sidecar(self, argv: list[str], label: str) -> None:
+        self._log_debug("SIDECAR", json.dumps(argv))
         try:
             proc = await asyncio.create_subprocess_exec(
                 *argv,
@@ -889,6 +1177,17 @@ class AgyStreamTransport(NDJSONTransport):
         updated_input: dict[str, Any] | None = None,
         updated_permissions: list[Any] | None = None,
     ) -> None:
+        del request_id, allow, updated_input, updated_permissions
+        return None
+
+    def _emit_agy_context(self, usage: Any) -> int | None:
+        if not isinstance(usage, dict):
+            return None
+        inp = usage.get("input_tokens")
+        if isinstance(inp, (int, float)) and inp > 0:
+            ctx = int(inp)
+            self._on_event(ContextUsageEvent(context_tokens=ctx, context_window=1_000_000))
+            return ctx
         return None
 
     def _handle_json(self, obj: dict[str, Any]) -> None:
@@ -898,6 +1197,10 @@ class AgyStreamTransport(NDJSONTransport):
             cid = str(obj.get("conversation_id") or "")
             init = obj.get("init") or {}
             self._session_id = cid
+            if init.get("model"):
+                self._model = str(init["model"])
+            if init.get("permission_mode"):
+                self._permission_mode = str(init["permission_mode"])
             self._emitted_tool_steps.clear()
             self._rendered_any_text_in_turn = False
             self._on_event(
@@ -915,6 +1218,8 @@ class AgyStreamTransport(NDJSONTransport):
             step_type = su.get("step_type")
             state = su.get("state")
             step_idx = su.get("step_index", -1)
+
+            self._emit_agy_context(su.get("usage"))
 
             if step_type == "user_input":
                 self._on_event(ActivityEvent("thinking", "Reasoning..."))
@@ -948,26 +1253,34 @@ class AgyStreamTransport(NDJSONTransport):
                 if state == "DONE":
                     err_obj = tool_info.get("error")
                     is_err = bool(err_obj)
-                    preview = ""
-                    if isinstance(err_obj, dict):
-                        preview = _first_line_preview(err_obj.get("message") or err_obj)
-                    elif err_obj:
-                        preview = _first_line_preview(err_obj)
-                    elif tool_info.get("output"):
-                        preview = _first_line_preview(tool_info.get("output"))
+                    raw_out = (
+                        err_obj.get("message") if isinstance(err_obj, dict)
+                        else err_obj if err_obj
+                        else tool_info.get("output")
+                    )
                     self._on_event(
                         ToolResultEvent(
                             tool_id=tid,
                             name=t_name,
-                            output_preview=preview,
+                            output_preview=_first_line_preview(raw_out),
+                            full_output=_extract_full_text(raw_out, limit=50_000),
                             is_error=is_err,
                         )
                     )
 
             sub_info = su.get("subagent_info")
             if isinstance(sub_info, dict) and sub_info.get("subagents"):
-                count = len(sub_info["subagents"])
-                self._on_event(NoticeEvent(f"Subagent activity ({count} active/reported)"))
+                subs = sub_info["subagents"]
+                names = [
+                    str(s.get("role") or s.get("type_name") or "subagent")
+                    for s in subs
+                    if isinstance(s, dict)
+                ]
+                summary = ", ".join(names[:4])
+                if len(names) > 4:
+                    summary += f" (+{len(names) - 4})"
+                suffix = f": {summary}" if summary else ""
+                self._on_event(NoticeEvent(f"Subagents ({len(subs)}){suffix}"))
             return
 
         if ev_name == "result":
@@ -975,6 +1288,7 @@ class AgyStreamTransport(NDJSONTransport):
             status = str(res.get("status") or "SUCCESS")
             usage = res.get("usage") or {}
             total_tokens = usage.get("total_tokens") if isinstance(usage, dict) else None
+            ctx_tokens = self._emit_agy_context(usage)
             resp_text = res.get("response")
             fallback = (
                 str(resp_text)
@@ -989,33 +1303,12 @@ class AgyStreamTransport(NDJSONTransport):
                     duration_s=res.get("duration_seconds"),
                     num_turns=res.get("num_turns"),
                     total_tokens=total_tokens,
+                    context_tokens=ctx_tokens,
+                    context_window=1_000_000 if ctx_tokens else None,
                     error=res.get("error"),
                     fallback_text=fallback,
                 )
             )
-
-
-class MockStreamTransport(AgyStreamTransport):
-    """Structured NDJSON transport for the built-in mock agent (--stream-json)."""
-
-    @property
-    def transport_name(self) -> str:
-        return "mock-stream"
-
-    def _launch_argv(self) -> list[str]:
-        argv = list(self.cmd)
-        if "--stream-json" not in argv:
-            argv.append("--stream-json")
-        return argv
-
-    async def send_user_input(self, text: str) -> None:
-        self._rendered_any_text_in_turn = False
-        await self._write_json(
-            {
-                "event": "user",
-                "message": {"content": text},
-            }
-        )
 
 
 def create_transport(
@@ -1027,10 +1320,19 @@ def create_transport(
     transport_override: str | None = None,
     model: str | None = None,
     permission_mode: str | None = None,
+    continue_session: bool = False,
+    resume_id: str | None = None,
+    effort: str | None = None,
+    sandbox: bool = False,
+    debug_log: Path | None = None,
     env: dict[str, str] | None = None,
 ) -> AgentTransport:
-    """Instantiate the appropriate transport for the selected adapter or CLI override."""
-    chosen = transport_override if transport_override and transport_override != "auto" else adapter.transport
+    """Instantiate the structured NDJSON transport for Claude Code or Antigravity CLI."""
+    chosen = (
+        transport_override
+        if transport_override and transport_override != "auto"
+        else adapter.transport
+    )
 
     if chosen == "claude-stream":
         return ClaudeStreamTransport(
@@ -1040,6 +1342,11 @@ def create_transport(
             on_exit=on_exit,
             model=model,
             permission_mode=permission_mode,
+            continue_session=continue_session,
+            resume_id=resume_id,
+            effort=effort,
+            sandbox=sandbox,
+            debug_log=debug_log,
             env=env,
         )
     if chosen == "agy-stream":
@@ -1050,23 +1357,11 @@ def create_transport(
             on_exit=on_exit,
             model=model,
             permission_mode=permission_mode,
+            continue_session=continue_session,
+            resume_id=resume_id,
+            effort=effort,
+            sandbox=sandbox,
+            debug_log=debug_log,
             env=env,
         )
-    if chosen == "mock-stream":
-        return MockStreamTransport(
-            cmd=cmd,
-            cwd=cwd,
-            on_event=on_event,
-            on_exit=on_exit,
-            model=model,
-            permission_mode=permission_mode,
-            env=env,
-        )
-    return PTYTransport(
-        cmd=cmd,
-        cwd=cwd,
-        on_event=on_event,
-        on_exit=on_exit,
-        disable_echo=adapter.disable_pty_echo,
-        env=env,
-    )
+    raise ValueError(f"Unsupported transport '{chosen}'. Supported: claude-stream, agy-stream.")

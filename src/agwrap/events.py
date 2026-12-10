@@ -38,6 +38,7 @@ class ToolResultEvent:
     tool_id: str
     name: str
     output_preview: str = ""
+    full_output: str = ""
     is_error: bool = False
 
 
@@ -48,6 +49,8 @@ class TurnResultEvent:
     num_turns: int | None = None
     cost_usd: float | None = None
     total_tokens: int | None = None
+    context_tokens: int | None = None
+    context_window: int | None = None
     error: str | None = None
     fallback_text: str | None = None
 
@@ -60,6 +63,41 @@ class PermissionRequestEvent:
     raw_input: dict[str, Any]
     suggestions: list[Any] = field(default_factory=list)
     reason: str | None = None
+
+
+@dataclass(frozen=True)
+class QuestionOption:
+    label: str
+    description: str = ""
+
+
+@dataclass(frozen=True)
+class ClarifyingQuestion:
+    question: str
+    header: str = ""
+    options: list[QuestionOption] = field(default_factory=list)
+    multi_select: bool = False
+
+
+@dataclass(frozen=True)
+class AskUserQuestionEvent:
+    request_id: str
+    questions: list[ClarifyingQuestion]
+    raw_input: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class ContextUsageEvent:
+    context_tokens: int
+    context_window: int | None = None
+
+
+@dataclass(frozen=True)
+class ControlAckEvent:
+    subtype: str
+    ok: bool
+    value: str = ""
+    error: str | None = None
 
 
 @dataclass(frozen=True)
@@ -84,11 +122,6 @@ class NoticeEvent:
     is_error: bool = False
 
 
-@dataclass(frozen=True)
-class RawLineEvent:
-    text: str
-
-
 AgentEvent = (
     SessionInitEvent
     | TextDeltaEvent
@@ -100,6 +133,8 @@ AgentEvent = (
     | ToolResultEvent
     | TurnResultEvent
     | PermissionRequestEvent
+    | AskUserQuestionEvent
+    | ContextUsageEvent
+    | ControlAckEvent
     | NoticeEvent
-    | RawLineEvent
 )

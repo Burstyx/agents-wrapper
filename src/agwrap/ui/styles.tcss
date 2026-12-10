@@ -53,7 +53,7 @@ Screen {
 
 #live-stream-preview {
     height: auto;
-    max-height: 3;
+    max-height: 6;
     background: #111113;
     color: #e4e4e7;
     border-left: outer #71717a;
@@ -174,7 +174,9 @@ ListView > ListItem.--highlight {
 }
 
 #prompt-row {
-    height: 3;
+    height: auto;
+    min-height: 3;
+    max-height: 8;
     background: #111113;
     border: round #27272a;
     padding: 0 1;
@@ -194,13 +196,30 @@ ListView > ListItem.--highlight {
 
 #command-input {
     width: 1fr;
+    height: 1;
+    min-height: 1;
+    max-height: 6;
     background: transparent;
     color: #f4f4f5;
     border: none;
     padding: 0;
 }
 
-ConfirmRevertModal, PermissionModal, AgentLauncherModal, SessionsModal {
+#command-input .text-area--cursor {
+    background: #fafafa;
+    color: #09090b;
+}
+
+#command-input .text-area--selection {
+    background: #27272a;
+    color: #f4f4f5;
+}
+
+#command-input .text-area--placeholder {
+    color: #52525b;
+}
+
+ConfirmRevertModal, PermissionModal, AgentLauncherModal, SessionsModal, AskUserQuestionModal, ToolOutputsModal {
     align: center middle;
     background: rgba(0, 0, 0, 0.78);
 }
@@ -254,8 +273,8 @@ ConfirmRevertModal, PermissionModal, AgentLauncherModal, SessionsModal {
     margin-bottom: 1;
 }
 
-#launcher-dialog, #sessions-dialog {
-    width: 72;
+#launcher-dialog, #sessions-dialog, #question-dialog {
+    width: 74;
     max-width: 92%;
     height: auto;
     padding: 1 2;
@@ -263,7 +282,7 @@ ConfirmRevertModal, PermissionModal, AgentLauncherModal, SessionsModal {
     border: round #3f3f46;
 }
 
-#launcher-title, #sessions-title {
+#launcher-title, #sessions-title, #question-title {
     text-style: bold;
     color: #f4f4f5;
     margin-bottom: 0;
@@ -274,7 +293,12 @@ ConfirmRevertModal, PermissionModal, AgentLauncherModal, SessionsModal {
     margin-bottom: 1;
 }
 
-#launcher-list, #sessions-modal-list {
+#question-prompt {
+    color: #e4e4e7;
+    margin: 1 0;
+}
+
+#launcher-list, #sessions-modal-list, #question-list {
     height: auto;
     max-height: 12;
     background: #09090b;
@@ -282,8 +306,9 @@ ConfirmRevertModal, PermissionModal, AgentLauncherModal, SessionsModal {
     margin-bottom: 1;
 }
 
-LauncherItem, SessionModalItem {
-    height: 2;
+LauncherItem, SessionModalItem, _QuestionOptionItem {
+    height: auto;
+    min-height: 2;
     padding: 0 1;
 }
 
@@ -294,7 +319,7 @@ LauncherItem, SessionModalItem {
     margin-bottom: 1;
 }
 
-#launcher-model {
+#launcher-model, #launcher-resume, #question-custom {
     width: 1fr;
     background: #09090b;
     color: #f4f4f5;
@@ -304,8 +329,48 @@ LauncherItem, SessionModalItem {
     display: none;
 }
 
-#launcher-model.visible {
+#launcher-model.visible, #launcher-resume.visible, #question-custom.visible {
     display: block;
+}
+
+#tools-dialog {
+    width: 88%;
+    max-width: 112;
+    height: 82%;
+    padding: 1 2;
+    background: #111113;
+    border: round #3f3f46;
+}
+
+#tools-title {
+    text-style: bold;
+    color: #f4f4f5;
+}
+
+#tools-subtitle {
+    color: #71717a;
+    margin-bottom: 1;
+}
+
+#tools-list {
+    height: 32%;
+    min-height: 4;
+    background: #09090b;
+    border: round #27272a;
+    margin-bottom: 1;
+}
+
+_ToolRecordItem {
+    height: 1;
+    padding: 0 1;
+}
+
+#tools-output {
+    height: 1fr;
+    background: #09090b;
+    border: round #27272a;
+    padding: 0 1;
+    margin-bottom: 1;
 }
 
 .modal-hints {

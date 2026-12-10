@@ -7,18 +7,21 @@ import time
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable
+from typing import Callable
 
+from rich.console import RenderableType
 from rich.text import Text
 
 from agwrap.adapters import AgentAdapter, AgentCommand
 from agwrap.events import (
     ActivityEvent,
     AgentEvent,
+    AskUserQuestionEvent,
     AssistantMessageEvent,
+    ContextUsageEvent,
+    ControlAckEvent,
     NoticeEvent,
     PermissionRequestEvent,
-    RawLineEvent,
     SessionInitEvent,
     TextDeltaEvent,
     ThinkingBlockEvent,
@@ -27,7 +30,14 @@ from agwrap.events import (
     ToolResultEvent,
     TurnResultEvent,
 )
-from agwrap.transports import AgentTransport, create_transport
+from agwrap.transports import (
+    AGY_SIDECAR_COMMANDS,
+    AgentTransport,
+    _first_line_preview,
+    create_transport,
+    normalize_agy_mode,
+)
+from agwrap.ui.markdown_fx import render_assistant_markdown
 
 
 class AgentState(str, Enum):
@@ -54,6 +64,17 @@ class ThinkingEntry:
     duration_s: float
 
 
+@dataclass
+class ToolRecord:
+    tool_id: str
+    name: str
+    summary: str
+    is_edit: bool
+    status: str = "running"
+    output: str = ""
+    is_error: bool = False
+
+
 def format_tokens(tokens: int) -> str:
     if tokens >= 1000:
         return f"{tokens / 1000:.1f}k tok"
@@ -61,7 +82,7 @@ def format_tokens(tokens: int) -> str:
 
 
 class AgentSession:
-    """Encapsulates one running agent transport, its transcript, thinking trace, and live state."""
+    """Encapsulates one running agent transport, its transcript, thinking trace, tools, and queue."""
 
     def __init__(
         self,
@@ -74,6 +95,11 @@ class AgentSession:
         transport_override: str | None = None,
         model: str | None = None,
         permission_mode: str | None = None,
+        continue_session: bool = False,
+        resume_id: str | None = None,
+        effort: str | None = None,
+        sandbox: bool = False,
+        debug_log: Path | None = None,
     ) -> None:
         self.id = session_id
         self.title = title
@@ -83,7 +109,12 @@ class AgentSession:
         self._on_update = on_update
         self.transport_override = transport_override
         self.model = model
-        self.permission_mode = permission_mode
+        self.permission_mode = permission_mode or adapter.default_permission_mode
+        self.continue_session = continue_session
+        self.resume_id = resume_id
+        self.effort = effort
+        self.sandbox = sandbox
+        self.debug_log = debug_log
 
         self.transport: AgentTransport = create_transport(
             adapter=self.adapter,
@@ -94,13 +125,19 @@ class AgentSession:
             transport_override=self.transport_override,
             model=self.model,
             permission_mode=self.permission_mode,
+            continue_session=self.continue_session,
+            resume_id=self.resume_id,
+            effort=self.effort,
+            sandbox=self.sandbox,
+            debug_log=self.debug_log,
         )
 
         self.state: AgentState = AgentState.STOPPED
         self.state_detail: str = ""
         self.stats_label: str | None = None
-        self.entries: list[Text] = []
-        self.raw_buf: str = ""
+        self.context_tokens: int | None = None
+        self.context_window: int | None = None
+        self.entries: list[RenderableType] = []
         self.delta_buf: str = ""
         self.thinking_buf: str = ""
         self.thinking_started_at: float | None = None
@@ -109,19 +146,26 @@ class AgentSession:
         self.last_thinking: ThinkingEntry | None = None
         self.thinking_expanded: bool = False
         self.pending_permission: PermissionRequestEvent | None = None
+        self.pending_question: AskUserQuestionEvent | None = None
+        self.tool_records: list[ToolRecord] = []
+        self.prompt_queue: list[str] = []
         self.unread: bool = False
         self.dynamic_commands: list[AgentCommand] = list(self.adapter.commands)
 
-        self._raw_flush_task: asyncio.Task[None] | None = None
-        self._pty_idle_task: asyncio.Task[None] | None = None
         self._closed: bool = False
+
+    @property
+    def context_pct(self) -> int | None:
+        if self.context_tokens is None or self.context_window is None or self.context_window <= 0:
+            return None
+        return min(100, int(round(100.0 * self.context_tokens / self.context_window)))
 
     def _emit(self, kind: str) -> None:
         if not self._closed:
             self._on_update(self, kind)
 
-    def _append_row(self, text: Text) -> None:
-        self.entries.append(text)
+    def _append_row(self, renderable: RenderableType) -> None:
+        self.entries.append(renderable)
         if len(self.entries) > 3000:
             self.entries.pop(0)
         self._emit("append")
@@ -137,9 +181,12 @@ class AgentSession:
         self._append_row(text)
 
     def append_user_echo(self, line: str) -> None:
+        lines = line.splitlines() or [""]
         text = Text()
         text.append("❯ ", style="bold #fafafa")
-        text.append(line, style="bold #f4f4f5")
+        text.append(lines[0], style="bold #f4f4f5")
+        for extra in lines[1:]:
+            text.append("\n  " + extra, style="#e4e4e7")
         self._append_row(text)
 
     def _log_chat_status(self, state: AgentState, detail: str = "") -> None:
@@ -175,49 +222,177 @@ class AgentSession:
 
     async def stop(self, timeout: float = 2.0) -> None:
         self._closed = True
-        self._cancel_timers()
         self.turn_started_at = None
         self._last_chat_phase = None
+        self.prompt_queue.clear()
         await self.transport.stop(timeout=timeout)
         if self.state not in (AgentState.EXITED, AgentState.STOPPED):
             self.state = AgentState.STOPPED
             self.state_detail = ""
 
     async def restart(self, rows: int = 36, cols: int = 100) -> None:
-        self._cancel_timers()
         await self.transport.stop()
         self.delta_buf = ""
-        self.raw_buf = ""
         self.thinking_buf = ""
         self.turn_started_at = None
         self._last_chat_phase = None
         self.pending_permission = None
+        self.pending_question = None
         await self.start(rows=rows, cols=cols)
 
     def interrupt(self) -> None:
         self.transport.interrupt()
         self.append_note("Sent SIGINT to agent.")
 
+    async def interrupt_turn(self) -> None:
+        if not self.transport.is_running:
+            self.append_note("Active agent process is not running.", error=True)
+            return
+        await self.transport.interrupt_turn()
+        self.append_note("Interruption envoyée au tour actif.")
+
     def clear_entries(self) -> None:
         self.entries.clear()
         self.delta_buf = ""
-        self.raw_buf = ""
         self._emit("preview")
 
-    def _cancel_timers(self) -> None:
-        for task in (self._raw_flush_task, self._pty_idle_task):
-            if task is not None and not task.done():
-                task.cancel()
-        self._raw_flush_task = None
-        self._pty_idle_task = None
+    def clear_queue(self) -> int:
+        count = len(self.prompt_queue)
+        self.prompt_queue.clear()
+        self._emit("state")
+        return count
+
+    async def switch_model(self, model: str) -> None:
+        target = model.strip()
+        if not target:
+            self.append_note(f"Modèle actif : {self.model or 'default'}")
+            return
+        self.model = target
+        ok = await self.transport.set_model(target)
+        if not ok:
+            self.append_note(f"Modèle réglé sur {target} (actif au prochain démarrage).")
+        self._emit("state")
+
+    async def switch_permission_mode(self, mode: str) -> None:
+        raw = mode.strip()
+        if not raw:
+            self.append_note(
+                f"Mode actif : {self.permission_mode or self.adapter.default_permission_mode}"
+            )
+            return
+        target = normalize_agy_mode(raw) or raw if self.adapter.name == "agy" else raw
+        self.permission_mode = target
+        ok = await self.transport.set_permission_mode(target)
+        if not ok:
+            self.append_note(f"Mode réglé sur {target} (actif au prochain démarrage).")
+        self._emit("state")
+
+    async def resume_conversation(self, conversation_id: str) -> None:
+        cid = conversation_id.strip()
+        if not cid:
+            self.append_note("Usage: :resume <session-id>", error=True)
+            return
+        self.resume_id = cid
+        self.continue_session = False
+        self.clear_entries()
+        self.tool_records.clear()
+        self.prompt_queue.clear()
+        self.last_thinking = None
+        self.thinking_buf = ""
+        self.turn_started_at = None
+        self._last_chat_phase = None
+        self.pending_permission = None
+        self.pending_question = None
+        self.append_note(f"Reprise de la conversation {cid}…")
+        await self.transport.restart_with_options(resume_id=cid, continue_session=False)
+        if self.transport.is_running:
+            self.state = AgentState.IDLE
+            self.state_detail = ""
+        self._emit("thinking")
+        self._emit("tools")
+        self._emit("state")
 
     async def send_user_input(self, text: str) -> None:
+        stripped = text.strip()
+        if not stripped:
+            return
+
+        parts = stripped.split(maxsplit=1)
+        head = parts[0].lower()
+        arg = parts[1].strip() if len(parts) > 1 else ""
+
+        if head == "/clear" or (self.adapter.name == "agy" and head == "/new"):
+            self.resume_id = None
+            self.continue_session = False
+            self.clear_entries()
+            self.tool_records.clear()
+            self.prompt_queue.clear()
+            self.last_thinking = None
+            self.thinking_buf = ""
+            self.stats_label = None
+            self.context_tokens = None
+            self.turn_started_at = None
+            self._last_chat_phase = None
+            self.pending_permission = None
+            self.pending_question = None
+            await self.transport.restart_with_options(resume_id=None, continue_session=False)
+            if self.transport.is_running:
+                self.state = AgentState.IDLE
+                self.state_detail = ""
+            self.append_note("Session réinitialisée.")
+            self._emit("thinking")
+            self._emit("tools")
+            self._emit("state")
+            return
+
+        if head == "/model":
+            self.append_user_echo(text)
+            if arg:
+                await self.switch_model(arg)
+                return
+            if self.adapter.name == "claude":
+                self.append_note(f"Modèle actif : {self.model or 'default'}. Usage : /model <slug>")
+                return
+
+        if head == "/mode":
+            self.append_user_echo(text)
+            if arg:
+                await self.switch_permission_mode(arg)
+            else:
+                modes = ", ".join(self.adapter.permission_modes)
+                self.append_note(f"Mode actif : {self.permission_mode} ({modes})")
+            return
+
+        if head == "/resume" and arg:
+            self.append_user_echo(text)
+            await self.resume_conversation(arg)
+            return
+
+        is_agy_sidecar = self.adapter.name == "agy" and head in AGY_SIDECAR_COMMANDS
+
+        if self.state in ACTIVE_STATES and not is_agy_sidecar:
+            self.prompt_queue.append(text)
+            preview = _first_line_preview(text, limit=70)
+            row = Text()
+            row.append(f"  ⏳ En file ({len(self.prompt_queue)}) · ", style="bold #a1a1aa")
+            row.append(preview, style="#71717a")
+            self._append_row(row)
+            self._emit("state")
+            return
+
         self.append_user_echo(text)
-        if not self.transport.is_running:
+        if not self.transport.is_running and not is_agy_sidecar:
             self.append_note(
                 "Agent process is not running. Use :start or :restart first.",
                 error=True,
             )
+            return
+
+        if is_agy_sidecar:
+            try:
+                await self.transport.send_user_input(text)
+            except Exception as exc:
+                self.append_note(f"Failed running {head}: {exc}", error=True)
             return
 
         now = time.monotonic()
@@ -267,6 +442,30 @@ class AgentSession:
             self._last_chat_phase = None
             self._set_state(AgentState.IDLE, "")
 
+    async def respond_question(self, answers: dict[str, str] | None) -> None:
+        req = self.pending_question
+        if req is None:
+            return
+        self.pending_question = None
+        try:
+            await self.transport.respond_question(
+                request_id=req.request_id,
+                raw_input=req.raw_input,
+                answers=answers,
+            )
+            if answers is not None:
+                summary = "; ".join(f"{k}: {v}" for k, v in list(answers.items())[:2])
+                self.append_note(f"Réponse envoyée · {summary}")
+            else:
+                self.append_note("Question ignorée.")
+            self._set_state(AgentState.THINKING, "reasoning...")
+            self._log_chat_status(AgentState.THINKING)
+        except Exception as exc:
+            self.append_note(f"Failed sending question answer: {exc}", error=True)
+            self.turn_started_at = None
+            self._last_chat_phase = None
+            self._set_state(AgentState.IDLE, "")
+
     def _set_state(self, state: AgentState, detail: str = "") -> None:
         if self.state != state or self.state_detail != detail:
             self.state = state
@@ -282,9 +481,9 @@ class AgentSession:
             self._emit("thinking")
 
     def _flush_delta_buf(self) -> None:
+        if self.delta_buf.strip():
+            self._append_row(render_assistant_markdown(self.delta_buf))
         if self.delta_buf:
-            for line in self.delta_buf.splitlines():
-                self._append_row(Text(line, style="#e4e4e7"))
             self.delta_buf = ""
             self._emit("preview")
 
@@ -302,10 +501,6 @@ class AgentSession:
         if self._closed:
             return
 
-        if isinstance(event, RawLineEvent):
-            self._handle_raw_chunk(event.text)
-            return
-
         if isinstance(event, SessionInitEvent):
             if event.model:
                 self.model = event.model
@@ -319,6 +514,22 @@ class AgentSession:
                 details = f"{details} mode={event.permission_mode}".strip()
             suffix = f" ({details})" if details else ""
             self.append_note(f"Session {short_sid} ready{suffix}")
+            self._emit("state")
+            return
+
+        if isinstance(event, ContextUsageEvent):
+            self.context_tokens = event.context_tokens
+            if event.context_window:
+                self.context_window = event.context_window
+            self._emit("state")
+            return
+
+        if isinstance(event, ControlAckEvent):
+            if event.ok:
+                label = f"{event.subtype} → {event.value}" if event.value else f"{event.subtype} OK"
+                self.append_note(label)
+            else:
+                self.append_note(f"{event.subtype} failed: {event.error or 'unknown error'}", error=True)
             self._emit("state")
             return
 
@@ -353,9 +564,6 @@ class AgentSession:
             self._set_state(AgentState.RESPONDING, "")
             self._log_chat_status(AgentState.RESPONDING)
             self.delta_buf += event.text
-            while "\n" in self.delta_buf:
-                line, self.delta_buf = self.delta_buf.split("\n", 1)
-                self._append_row(Text(line, style="#e4e4e7"))
             self._emit("preview")
             return
 
@@ -364,8 +572,8 @@ class AgentSession:
             self._flush_delta_buf()
             self._set_state(AgentState.RESPONDING, "")
             self._log_chat_status(AgentState.RESPONDING)
-            for line in event.text.splitlines():
-                self._append_row(Text(line, style="#e4e4e7"))
+            if event.text.strip():
+                self._append_row(render_assistant_markdown(event.text))
             return
 
         if isinstance(event, ToolCallEvent):
@@ -373,6 +581,19 @@ class AgentSession:
             self._flush_delta_buf()
             self._last_chat_phase = AgentState.WRITING
             self._set_state(AgentState.WRITING, event.name)
+            self.tool_records.append(
+                ToolRecord(
+                    tool_id=event.tool_id,
+                    name=event.name,
+                    summary=event.summary,
+                    is_edit=event.is_edit,
+                    status="running",
+                )
+            )
+            if len(self.tool_records) > 200:
+                self.tool_records.pop(0)
+            self._emit("tools")
+
             action_label = "Écriture" if event.is_edit else "Exécution"
             row = Text()
             row.append("  ⚙ ", style="bold #4ade80" if event.is_edit else "bold #e4e4e7")
@@ -386,6 +607,34 @@ class AgentSession:
             return
 
         if isinstance(event, ToolResultEvent):
+            target_rec: ToolRecord | None = None
+            for rec in reversed(self.tool_records):
+                if event.tool_id and rec.tool_id == event.tool_id:
+                    target_rec = rec
+                    break
+                if not event.tool_id and rec.name == event.name and rec.status == "running":
+                    target_rec = rec
+                    break
+            full_text = event.full_output or event.output_preview
+            if target_rec is not None:
+                target_rec.status = "error" if event.is_error else "done"
+                target_rec.is_error = event.is_error
+                target_rec.output = full_text
+            else:
+                self.tool_records.append(
+                    ToolRecord(
+                        tool_id=event.tool_id,
+                        name=event.name,
+                        summary="",
+                        is_edit=False,
+                        status="error" if event.is_error else "done",
+                        output=full_text,
+                        is_error=event.is_error,
+                    )
+                )
+            self._emit("tools")
+
+            has_more = "\n" in full_text or len(full_text) > 120
             row = Text()
             if event.is_error:
                 row.append("  ✖ ", style="bold #f87171")
@@ -397,6 +646,8 @@ class AgentSession:
                 row.append(event.name, style="#4ade80")
                 if event.output_preview:
                     row.append(f" · {event.output_preview}", style="#52525b")
+            if has_more:
+                row.append("  · Ctrl+O", style="#3f3f46")
             self._append_row(row)
             self._emit("git_hint")
             return
@@ -404,9 +655,13 @@ class AgentSession:
         if isinstance(event, TurnResultEvent):
             self._finalize_thinking()
             self._flush_delta_buf()
-            if event.fallback_text:
-                for line in event.fallback_text.splitlines():
-                    self._append_row(Text(line, style="#e4e4e7"))
+            if event.fallback_text and event.fallback_text.strip():
+                self._append_row(render_assistant_markdown(event.fallback_text))
+
+            if event.context_tokens is not None:
+                self.context_tokens = event.context_tokens
+            if event.context_window is not None:
+                self.context_window = event.context_window
 
             parts: list[str] = []
             if event.duration_s is not None:
@@ -438,6 +693,10 @@ class AgentSession:
             self._last_chat_phase = None
             self._set_state(AgentState.IDLE, "")
             self._emit("git_hint")
+
+            if self.prompt_queue and not is_err and self.transport.is_running:
+                next_prompt = self.prompt_queue.pop(0)
+                asyncio.create_task(self.send_user_input(next_prompt))
             return
 
         if isinstance(event, PermissionRequestEvent):
@@ -455,65 +714,25 @@ class AgentSession:
             self._emit("permission")
             return
 
+        if isinstance(event, AskUserQuestionEvent):
+            self._finalize_thinking()
+            self._flush_delta_buf()
+            self.pending_question = event
+            self._last_chat_phase = AgentState.PERMISSION
+            row = Text()
+            row.append("  ❓ Question de l'agent · ", style="bold #fbbf24")
+            row.append(f"{len(event.questions)} question(s)", style="#e4e4e7")
+            self._append_row(row)
+            self._set_state(AgentState.PERMISSION, "question")
+            self._emit("question")
+            return
+
         if isinstance(event, NoticeEvent):
             self.append_note(event.text, error=event.is_error)
-
-    def _handle_raw_chunk(self, chunk: str) -> None:
-        self._set_state(AgentState.RESPONDING, "Stream PTY")
-        if self.turn_started_at is not None:
-            self._log_chat_status(AgentState.RESPONDING)
-        self.raw_buf += chunk
-        hint_detected = False
-
-        while "\n" in self.raw_buf:
-            line, self.raw_buf = self.raw_buf.split("\n", 1)
-            self._append_row(Text.from_ansi(line))
-            if self.adapter.detect_file_change_hint(line):
-                hint_detected = True
-
-        if self._raw_flush_task is not None and not self._raw_flush_task.done():
-            self._raw_flush_task.cancel()
-        if self.raw_buf:
-            self._raw_flush_task = asyncio.create_task(self._delayed_raw_flush())
-
-        if self._pty_idle_task is not None and not self._pty_idle_task.done():
-            self._pty_idle_task.cancel()
-        self._pty_idle_task = asyncio.create_task(self._delayed_pty_idle())
-
-        if hint_detected:
-            self._emit("git_hint")
-
-    async def _delayed_raw_flush(self) -> None:
-        try:
-            await asyncio.sleep(0.06)
-        except asyncio.CancelledError:
-            return
-        if self._closed or not self.raw_buf:
-            self.raw_buf = ""
-            return
-        line = self.raw_buf
-        self.raw_buf = ""
-        self._append_row(Text.from_ansi(line))
-        if self.adapter.detect_file_change_hint(line):
-            self._emit("git_hint")
-
-    async def _delayed_pty_idle(self) -> None:
-        try:
-            await asyncio.sleep(0.4)
-        except asyncio.CancelledError:
-            return
-        if not self._closed and self.state == AgentState.RESPONDING:
-            self.turn_started_at = None
-            self._last_chat_phase = None
-            self._set_state(AgentState.IDLE, "")
 
     def _handle_exit(self, code: int) -> None:
         if self._closed:
             return
-        self._cancel_timers()
-        if self.raw_buf:
-            self._append_row(Text.from_ansi(self.raw_buf))
-            self.raw_buf = ""
         self._finalize_thinking()
         self._flush_delta_buf()
         self.append_note(
@@ -522,6 +741,7 @@ class AgentSession:
         )
         self.turn_started_at = None
         self._last_chat_phase = None
+        self.prompt_queue.clear()
         self.state = AgentState.EXITED
         self.state_detail = f"exit {code}"
         self._emit("exit")

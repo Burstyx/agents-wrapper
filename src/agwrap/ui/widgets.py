@@ -13,16 +13,16 @@ from textual.containers import Vertical
 from textual.message import Message
 from textual.screen import ModalScreen
 from textual.timer import Timer
-from textual.widgets import Input, Label, ListItem, ListView, RichLog, Static
+from textual.widgets import Input, Label, ListItem, ListView, RichLog, Static, TextArea
 
 from agwrap.adapters import ADAPTERS, AgentAdapter, detect_installed_adapters
-from agwrap.events import PermissionRequestEvent
+from agwrap.events import AskUserQuestionEvent, PermissionRequestEvent
+from agwrap.files import append_prompt_history, load_prompt_history
 from agwrap.git_diff import FileChange, RepoState
-from agwrap.session import ACTIVE_STATES, AgentSession, AgentState
+from agwrap.session import ACTIVE_STATES, AgentSession, AgentState, ToolRecord
 
 _SPINNER_FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
 _WAVE_FRAMES = ("≈", "∼", "~", "≈", "∿", "~")
-_PERMISSION_MODES = ("default", "auto", "acceptEdits", "plan", "bypassPermissions")
 
 
 class StatusBanner(Static):
@@ -35,14 +35,18 @@ class StatusBanner(Static):
         agent_state: AgentState,
         pid: int | None,
         repo: RepoState,
-        transport_label: str = "pty",
+        transport_label: str = "claude-stream",
         model: str | None = None,
+        permission_mode: str | None = None,
+        context_pct: int | None = None,
+        queue_len: int = 0,
         stats_label: str | None = None,
         layout_label: str = "",
         sessions: list[AgentSession] | None = None,
         active_session_id: str | None = None,
         anim_tick: int = 0,
     ) -> None:
+        del pid, transport_label
         grid = Table.grid(expand=True)
         grid.add_column(justify="left", ratio=1)
         grid.add_column(justify="right", ratio=1)
@@ -73,6 +77,15 @@ class StatusBanner(Static):
         else:
             left.append("○ stopped", style="#71717a")
 
+        if permission_mode:
+            left.append(" ", style="")
+            if permission_mode == "bypassPermissions":
+                left.append("[bypass]", style="bold #fbbf24")
+            elif permission_mode == "plan":
+                left.append("[plan]", style="bold #d4d4d8")
+            else:
+                left.append(f"[{permission_mode}]", style="#71717a")
+
         if model:
             left.append(" · ", style="#3f3f46")
             left.append(model, style="#a1a1aa")
@@ -92,6 +105,15 @@ class StatusBanner(Static):
                 right.append(f" {glyph}{bg_busy}", style="#e4e4e7")
             elif bg_unread:
                 right.append(f" •{bg_unread}", style="#4ade80")
+            right.append(" · ", style="#3f3f46")
+
+        if queue_len > 0:
+            right.append(f"q:{queue_len}", style="bold #d4d4d8")
+            right.append(" · ", style="#3f3f46")
+
+        if context_pct is not None:
+            ctx_style = "#f87171" if context_pct >= 90 else ("#fbbf24" if context_pct >= 75 else "#71717a")
+            right.append(f"ctx {context_pct}%", style=ctx_style)
             right.append(" · ", style="#3f3f46")
 
         if stats_label:
@@ -400,11 +422,17 @@ class TurnStatusLine(Static):
             txt.append("Réponse en cours…", style="#e4e4e7")
         elif st == AgentState.PERMISSION:
             txt.append("  ⏳ ", style="bold #fbbf24")
-            txt.append(f"En attente d'approbation · {detail or 'outil'}", style="bold #fbbf24")
+            if detail == "question":
+                txt.append("En attente de votre réponse…", style="bold #fbbf24")
+            else:
+                txt.append(f"En attente d'approbation · {detail or 'outil'}", style="bold #fbbf24")
 
         if sess.turn_started_at is not None:
             elapsed = max(0.0, time.monotonic() - sess.turn_started_at)
             txt.append(f"  {elapsed:.1f}s", style="#52525b")
+
+        if sess.prompt_queue:
+            txt.append(f"  ·  {len(sess.prompt_queue)} en file", style="#71717a")
 
         self.update(txt)
 
@@ -550,33 +578,31 @@ class LauncherItem(ListItem):
         self.adapter = adapter
         self.installed = installed
         txt = Text(no_wrap=True)
-        if adapter.name == "mock":
-            txt.append("● ", style="bold #e4e4e7")
-        elif installed:
+        if installed:
             txt.append("● ", style="bold #4ade80")
         else:
             txt.append("○ ", style="#52525b")
 
-        txt.append(f"{adapter.display_name:<24}", style="bold #f4f4f5")
+        txt.append(f"{adapter.display_name:<26}", style="bold #f4f4f5")
         txt.append(f" [{adapter.transport}]", style="#71717a")
         txt.append("\n  ", style="")
-        if adapter.name == "mock":
-            txt.append("Built-in demo (0 token) · thinking + tools + diffs", style="#a1a1aa")
-        elif installed:
+        if installed:
             txt.append(f"Installed on PATH ({' '.join(adapter.default_cmd)})", style="#4ade80")
         else:
-            txt.append(f"Not found on PATH ({' '.join(adapter.default_cmd)})", style="#52525b")
+            txt.append(f"Not found on PATH ({' '.join(adapter.default_cmd)})", style="#71717a")
         super().__init__(Static(txt, markup=False))
 
 
 class AgentLauncherModal(ModalScreen[dict | None]):
-    """100% keyboard-first zero-config agent selector."""
+    """100% keyboard-first launcher for Claude Code & Antigravity CLI."""
 
     BINDINGS = [
         Binding("j", "cursor_down", "Down", show=False),
         Binding("k", "cursor_up", "Up", show=False),
         Binding("p", "cycle_mode", "Mode", show=False),
+        Binding("c", "toggle_continue", "Continue", show=False),
         Binding("m", "toggle_model_input", "Model", show=False),
+        Binding("r", "toggle_resume_input", "Resume", show=False),
         Binding("escape", "cancel_or_back", "Cancel", show=False),
     ]
 
@@ -584,15 +610,15 @@ class AgentLauncherModal(ModalScreen[dict | None]):
         super().__init__()
         self._initial = initial
         self._availability = detect_installed_adapters()
-        order = ("claude", "agy", "mock", "aider", "codex", "generic")
-        self._ordered: list[AgentAdapter] = [
-            ADAPTERS[k] for k in order if k in ADAPTERS
-        ]
-        self._mode_idx = 0
+        order = ("claude", "agy")
+        self._ordered: list[AgentAdapter] = [ADAPTERS[k] for k in order if k in ADAPTERS]
+        self._selected_adapter: AgentAdapter = self._ordered[0]
+        self._mode_idx: int = 0
+        self._continue_session: bool = False
 
     def compose(self):
         title = "◈ Select an Agent" if self._initial else "◈ New Parallel Session"
-        subtitle = "Zero-config launcher · arrow/jk to navigate, Enter to start"
+        subtitle = "Claude Code & Antigravity CLI · arrow/jk to navigate, Enter to launch"
         with Vertical(id="launcher-dialog"):
             yield Static(title, id="launcher-title", markup=False)
             yield Static(subtitle, id="launcher-subtitle", markup=False)
@@ -603,8 +629,13 @@ class AgentLauncherModal(ModalScreen[dict | None]):
                 placeholder="Model slug (Enter to launch, Esc to cancel input)...",
                 compact=True,
             )
+            yield Input(
+                id="launcher-resume",
+                placeholder="Resume session/conversation ID (Enter to launch, Esc to cancel)...",
+                compact=True,
+            )
             yield Static(
-                "↑↓/jk select  ·  Enter launch  ·  p permission mode  ·  m model  ·  Esc cancel",
+                "↑↓/jk select · Enter launch · p mode · c continue · r resume · m model · Esc cancel",
                 classes="modal-hints",
                 markup=False,
             )
@@ -619,38 +650,63 @@ class AgentLauncherModal(ModalScreen[dict | None]):
             if not found_preferred and installed:
                 default_idx = idx
                 found_preferred = True
+        self._selected_adapter = self._ordered[default_idx]
+        self._mode_idx = 0
         lv.index = default_idx
         self._refresh_config_line()
         lv.focus()
 
+    def _current_modes(self) -> tuple[str, ...]:
+        modes = self._selected_adapter.permission_modes
+        return modes or ("default",)
+
+    def _current_mode(self) -> str:
+        modes = self._current_modes()
+        return modes[self._mode_idx % len(modes)]
+
     def _refresh_config_line(self) -> None:
-        mode = _PERMISSION_MODES[self._mode_idx]
+        mode = self._current_mode()
         model_val = self.query_one("#launcher-model", Input).value.strip() or "default"
+        resume_val = self.query_one("#launcher-resume", Input).value.strip()
         cfg = Text()
         cfg.append("Mode: ", style="#71717a")
-        cfg.append(mode, style="bold #e4e4e7")
+        cfg.append(mode, style="bold #fbbf24" if mode == "bypassPermissions" else "bold #e4e4e7")
         cfg.append("   ·   Model: ", style="#71717a")
         cfg.append(model_val, style="bold #e4e4e7")
+        if resume_val:
+            cfg.append("   ·   Resume: ", style="#71717a")
+            cfg.append(resume_val[:12], style="bold #4ade80")
+        elif self._continue_session:
+            cfg.append("   ·   ", style="#71717a")
+            cfg.append("-c continue", style="bold #4ade80")
         self.query_one("#launcher-config-line", Static).update(cfg)
+
+    def on_list_view_highlighted(self, event: ListView.Highlighted) -> None:
+        if isinstance(event.item, LauncherItem):
+            if event.item.adapter.name != self._selected_adapter.name:
+                self._selected_adapter = event.item.adapter
+                self._mode_idx = 0
+                self._refresh_config_line()
 
     def _emit_choice(self) -> None:
         lv = self.query_one("#launcher-list", ListView)
         item = lv.highlighted_child
-        if not isinstance(item, LauncherItem):
-            if not self._ordered:
-                self.dismiss(None)
-                return
-            adapter = self._ordered[0]
-        else:
+        if isinstance(item, LauncherItem):
             adapter = item.adapter
+            self._selected_adapter = adapter
+        else:
+            adapter = self._selected_adapter
 
         model = self.query_one("#launcher-model", Input).value.strip() or None
-        mode = _PERMISSION_MODES[self._mode_idx]
+        resume_id = self.query_one("#launcher-resume", Input).value.strip() or None
+        mode = self._current_mode()
         self.dismiss(
             {
                 "adapter_name": adapter.name,
                 "model": model,
-                "permission_mode": None if mode == "default" else mode,
+                "permission_mode": mode,
+                "continue_session": self._continue_session and resume_id is None,
+                "resume_id": resume_id,
             }
         )
 
@@ -658,11 +714,11 @@ class AgentLauncherModal(ModalScreen[dict | None]):
         self._emit_choice()
 
     def on_input_changed(self, event: Input.Changed) -> None:
-        if event.input.id == "launcher-model":
+        if event.input.id in ("launcher-model", "launcher-resume"):
             self._refresh_config_line()
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
-        if event.input.id == "launcher-model":
+        if event.input.id in ("launcher-model", "launcher-resume"):
             self._emit_choice()
 
     def action_cursor_down(self) -> None:
@@ -672,7 +728,12 @@ class AgentLauncherModal(ModalScreen[dict | None]):
         self.query_one("#launcher-list", ListView).action_cursor_up()
 
     def action_cycle_mode(self) -> None:
-        self._mode_idx = (self._mode_idx + 1) % len(_PERMISSION_MODES)
+        modes = self._current_modes()
+        self._mode_idx = (self._mode_idx + 1) % len(modes)
+        self._refresh_config_line()
+
+    def action_toggle_continue(self) -> None:
+        self._continue_session = not self._continue_session
         self._refresh_config_line()
 
     def action_toggle_model_input(self) -> None:
@@ -684,12 +745,22 @@ class AgentLauncherModal(ModalScreen[dict | None]):
             inp.add_class("visible")
             inp.focus()
 
-    def action_cancel_or_back(self) -> None:
-        inp = self.query_one("#launcher-model", Input)
-        if self.focused is inp:
+    def action_toggle_resume_input(self) -> None:
+        inp = self.query_one("#launcher-resume", Input)
+        if inp.has_class("visible") and self.focused is inp:
             inp.remove_class("visible")
             self.query_one("#launcher-list", ListView).focus()
-            return
+        else:
+            inp.add_class("visible")
+            inp.focus()
+
+    def action_cancel_or_back(self) -> None:
+        for inp_id in ("#launcher-model", "#launcher-resume"):
+            inp = self.query_one(inp_id, Input)
+            if self.focused is inp:
+                inp.remove_class("visible")
+                self.query_one("#launcher-list", ListView).focus()
+                return
         self.dismiss(None)
 
 
@@ -779,17 +850,392 @@ class PermissionModal(ModalScreen[tuple[str, bool]]):
         self.dismiss(("deny", False))
 
 
-class CommandInput(Input):
-    """Prompt input supporting Up/Down history and Tab completion."""
+class _QuestionOptionItem(ListItem):
+    """Selectable option inside AskUserQuestionModal."""
+
+    def __init__(self, index: int, label: str, description: str = "", is_custom: bool = False) -> None:
+        self.option_index = index
+        self.option_label = label
+        self.description = description
+        self.is_custom = is_custom
+        self._widget = Static("", markup=False)
+        super().__init__(self._widget)
+
+    def render_option(self, multi_select: bool, selected: bool) -> None:
+        txt = Text(no_wrap=True, overflow="ellipsis")
+        if self.is_custom:
+            txt.append("  [o] ", style="#71717a")
+            txt.append(self.option_label, style="#d4d4d8")
+        else:
+            if multi_select:
+                mark = "[x] " if selected else "[ ] "
+                txt.append(mark, style="bold #4ade80" if selected else "#71717a")
+            txt.append(f"[{self.option_index + 1}] ", style="#71717a")
+            txt.append(self.option_label, style="bold #fafafa" if selected else "#f4f4f5")
+            if self.description:
+                txt.append(f"\n      {self.description}", style="#71717a")
+        self._widget.update(txt)
+
+
+class AskUserQuestionModal(ModalScreen[dict[str, str] | None]):
+    """100% keyboard-first modal answering AskUserQuestion control requests."""
+
+    BINDINGS = [
+        Binding("j", "cursor_down", "Down", show=False),
+        Binding("k", "cursor_up", "Up", show=False),
+        Binding("space", "toggle_current", "Toggle", show=False),
+        Binding("o", "open_custom", "Custom", show=False),
+        Binding("escape", "cancel_or_close", "Cancel", show=False),
+        Binding("1", "pick_num(0)", "1", show=False),
+        Binding("2", "pick_num(1)", "2", show=False),
+        Binding("3", "pick_num(2)", "3", show=False),
+        Binding("4", "pick_num(3)", "4", show=False),
+        Binding("5", "pick_num(4)", "5", show=False),
+        Binding("6", "pick_num(5)", "6", show=False),
+        Binding("7", "pick_num(6)", "7", show=False),
+        Binding("8", "pick_num(7)", "8", show=False),
+        Binding("9", "pick_num(8)", "9", show=False),
+    ]
+
+    def __init__(self, event: AskUserQuestionEvent) -> None:
+        super().__init__()
+        self._event = event
+        self._q_idx = 0
+        self._answers: dict[str, str] = {}
+        self._selected: set[int] = set()
+
+    def compose(self):
+        with Vertical(id="question-dialog"):
+            yield Static("", id="question-title", markup=False)
+            yield Static("", id="question-prompt", markup=False)
+            yield ListView(id="question-list")
+            yield Input(
+                id="question-custom",
+                placeholder="Type your answer and press Enter (Esc to return)...",
+                compact=True,
+            )
+            yield Static("", id="question-hints", classes="modal-hints", markup=False)
+
+    async def on_mount(self) -> None:
+        await self._render_current_question()
+
+    async def _render_current_question(self) -> None:
+        questions = self._event.questions
+        if self._q_idx >= len(questions):
+            self.dismiss(self._answers)
+            return
+
+        q = questions[self._q_idx]
+        self._selected.clear()
+        hdr = f" [{q.header}]" if q.header else ""
+        self.query_one("#question-title", Static).update(
+            f"❓ Question {self._q_idx + 1}/{len(questions)}{hdr}"
+        )
+        self.query_one("#question-prompt", Static).update(q.question)
+
+        custom_inp = self.query_one("#question-custom", Input)
+        custom_inp.value = ""
+        custom_inp.remove_class("visible")
+
+        lv = self.query_one("#question-list", ListView)
+        await lv.clear()
+        for idx, opt in enumerate(q.options):
+            item = _QuestionOptionItem(idx, opt.label, opt.description)
+            item.render_option(multi_select=q.multi_select, selected=False)
+            await lv.append(item)
+
+        custom_item = _QuestionOptionItem(len(q.options), "Other (custom response)...", is_custom=True)
+        custom_item.render_option(multi_select=False, selected=False)
+        await lv.append(custom_item)
+
+        hints = (
+            "↑↓/jk nav · Space toggle · Enter confirm · o custom · Esc cancel"
+            if q.multi_select
+            else "↑↓/jk nav · 1-9/Enter select · o custom · Esc cancel"
+        )
+        self.query_one("#question-hints", Static).update(hints)
+        if lv.children:
+            lv.index = 0
+        lv.focus()
+
+    async def _submit_answer(self, answer_text: str) -> None:
+        q = self._event.questions[self._q_idx]
+        self._answers[q.question] = answer_text
+        self._q_idx += 1
+        if self._q_idx >= len(self._event.questions):
+            self.dismiss(self._answers)
+        else:
+            await self._render_current_question()
+
+    def _refresh_option_items(self) -> None:
+        q = self._event.questions[self._q_idx]
+        lv = self.query_one("#question-list", ListView)
+        for child in lv.children:
+            if isinstance(child, _QuestionOptionItem) and not child.is_custom:
+                child.render_option(
+                    multi_select=q.multi_select,
+                    selected=(child.option_index in self._selected),
+                )
+
+    async def on_list_view_selected(self, event: ListView.Selected) -> None:
+        item = event.item
+        if not isinstance(item, _QuestionOptionItem):
+            return
+        if item.is_custom:
+            self.action_open_custom()
+            return
+        q = self._event.questions[self._q_idx]
+        if q.multi_select:
+            if not self._selected:
+                self._selected.add(item.option_index)
+            chosen = [q.options[i].label for i in sorted(self._selected) if 0 <= i < len(q.options)]
+            await self._submit_answer(", ".join(chosen))
+        else:
+            await self._submit_answer(item.option_label)
+
+    async def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id == "question-custom":
+            val = event.value.strip()
+            if val:
+                await self._submit_answer(val)
+
+    def action_cursor_down(self) -> None:
+        if not self.query_one("#question-custom", Input).has_class("visible"):
+            self.query_one("#question-list", ListView).action_cursor_down()
+
+    def action_cursor_up(self) -> None:
+        if not self.query_one("#question-custom", Input).has_class("visible"):
+            self.query_one("#question-list", ListView).action_cursor_up()
+
+    def action_toggle_current(self) -> None:
+        q = self._event.questions[self._q_idx]
+        if not q.multi_select:
+            return
+        lv = self.query_one("#question-list", ListView)
+        item = lv.highlighted_child
+        if isinstance(item, _QuestionOptionItem) and not item.is_custom:
+            if item.option_index in self._selected:
+                self._selected.remove(item.option_index)
+            else:
+                self._selected.add(item.option_index)
+            self._refresh_option_items()
+
+    async def action_pick_num(self, index: int) -> None:
+        custom_inp = self.query_one("#question-custom", Input)
+        if custom_inp.has_class("visible"):
+            return
+        q = self._event.questions[self._q_idx]
+        if not (0 <= index < len(q.options)):
+            return
+        if q.multi_select:
+            if index in self._selected:
+                self._selected.remove(index)
+            else:
+                self._selected.add(index)
+            self._refresh_option_items()
+        else:
+            await self._submit_answer(q.options[index].label)
+
+    def action_open_custom(self) -> None:
+        inp = self.query_one("#question-custom", Input)
+        inp.add_class("visible")
+        inp.focus()
+
+    def action_cancel_or_close(self) -> None:
+        inp = self.query_one("#question-custom", Input)
+        if inp.has_class("visible") and self.focused is inp:
+            inp.remove_class("visible")
+            self.query_one("#question-list", ListView).focus()
+            return
+        self.dismiss(None)
+
+
+class _ToolRecordItem(ListItem):
+    """Row inside ToolOutputsModal representing one tool invocation."""
+
+    def __init__(self, record: ToolRecord) -> None:
+        self.record = record
+        txt = Text(no_wrap=True, overflow="ellipsis")
+        if record.status == "error":
+            txt.append("✖ ", style="bold #f87171")
+        elif record.status == "done":
+            txt.append("↳ ", style="bold #4ade80")
+        else:
+            txt.append("⚙ ", style="bold #fbbf24")
+        txt.append(record.name, style="bold #f4f4f5")
+        if record.summary:
+            txt.append(f"  {record.summary}", style="#71717a")
+        super().__init__(Static(txt, markup=False))
+
+
+class ToolOutputsModal(ModalScreen[None]):
+    """Keyboard-only modal for inspecting full stdout/stderr/payload of tool calls."""
+
+    BINDINGS = [
+        Binding("j", "move_down", "Down", show=False),
+        Binding("k", "move_up", "Up", show=False),
+        Binding("h", "focus_list", "List", show=False),
+        Binding("l", "focus_output", "Output", show=False),
+        Binding("tab", "swap_focus", "Swap", show=False),
+        Binding("escape", "close", "Close", show=False),
+        Binding("q", "close", "Close", show=False),
+        Binding("ctrl+o", "close", "Close", show=False),
+    ]
+
+    def __init__(self, records: list[ToolRecord]) -> None:
+        super().__init__()
+        self._records = list(records)
+
+    def compose(self):
+        with Vertical(id="tools-dialog"):
+            yield Static("⚙ Tool Outputs", id="tools-title", markup=False)
+            yield Static(
+                f"{len(self._records)} tool call(s) in this session",
+                id="tools-subtitle",
+                markup=False,
+            )
+            yield ListView(id="tools-list")
+            yield RichLog(
+                id="tools-output",
+                highlight=False,
+                markup=False,
+                wrap=True,
+                auto_scroll=False,
+            )
+            yield Static(
+                "↑↓/jk select or scroll · h/l/Tab swap pane · Esc/q/Ctrl+O close",
+                classes="modal-hints",
+                markup=False,
+            )
+
+    async def on_mount(self) -> None:
+        lv = self.query_one("#tools-list", ListView)
+        if not self._records:
+            out = self.query_one("#tools-output", RichLog)
+            out.write(Text("Aucun appel d'outil enregistré dans cette session.", style="#71717a"))
+            lv.focus()
+            return
+        for rec in self._records:
+            await lv.append(_ToolRecordItem(rec))
+        last_idx = len(self._records) - 1
+        lv.index = last_idx
+        self._render_record(self._records[last_idx])
+        lv.focus()
+
+    def _render_record(self, rec: ToolRecord) -> None:
+        out = self.query_one("#tools-output", RichLog)
+        out.clear()
+        hdr = Text()
+        hdr.append(rec.name, style="bold #fafafa")
+        if rec.summary:
+            hdr.append(f"  {rec.summary}", style="#a1a1aa")
+        hdr.append(f"  [{rec.status}]", style="#f87171" if rec.is_error else "#4ade80")
+        out.write(hdr)
+        out.write(Text("─" * 60, style="#27272a"))
+        body = rec.output.strip("\n") if rec.output else ("(en cours…)" if rec.status == "running" else "(aucune sortie)")
+        out.write(Text(body, style="#f87171" if rec.is_error else "#e4e4e7"))
+
+    def on_list_view_highlighted(self, event: ListView.Highlighted) -> None:
+        if isinstance(event.item, _ToolRecordItem):
+            self._render_record(event.item.record)
+
+    def on_list_view_selected(self, event: ListView.Selected) -> None:
+        if isinstance(event.item, _ToolRecordItem):
+            self._render_record(event.item.record)
+
+    def action_move_down(self) -> None:
+        lv = self.query_one("#tools-list", ListView)
+        if self.focused is lv:
+            lv.action_cursor_down()
+        else:
+            out = self.query_one("#tools-output", RichLog)
+            out.scroll_to(y=out.scroll_offset.y + 3, animate=False)
+
+    def action_move_up(self) -> None:
+        lv = self.query_one("#tools-list", ListView)
+        if self.focused is lv:
+            lv.action_cursor_up()
+        else:
+            out = self.query_one("#tools-output", RichLog)
+            out.scroll_to(y=max(0, out.scroll_offset.y - 3), animate=False)
+
+    def action_focus_list(self) -> None:
+        self.query_one("#tools-list", ListView).focus()
+
+    def action_focus_output(self) -> None:
+        self.query_one("#tools-output", RichLog).focus()
+
+    def action_swap_focus(self) -> None:
+        lv = self.query_one("#tools-list", ListView)
+        out = self.query_one("#tools-output", RichLog)
+        if self.focused is lv:
+            out.focus()
+        else:
+            lv.focus()
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+
+class CommandInput(TextArea):
+    """Multiline prompt input with Enter submit, Shift+Enter/Ctrl+J newline, Tab complete, and persistent history."""
+
+    class Submitted(Message):
+        """Posted when user submits the prompt with Enter."""
+
+        def __init__(self, input_widget: "CommandInput", value: str) -> None:
+            self.input = input_widget
+            self.value = value
+            super().__init__()
 
     class TabComplete(Message):
-        """Posted when user presses Tab inside the command input."""
+        """Posted when user presses Tab inside the prompt."""
 
     def __init__(self, **kwargs) -> None:
+        kwargs.setdefault("soft_wrap", True)
+        kwargs.setdefault("show_line_numbers", False)
+        kwargs.setdefault("highlight_cursor_line", False)
+        kwargs.setdefault("tab_behavior", "indent")
+        kwargs.setdefault("theme", "css")
+        kwargs.setdefault("compact", True)
         super().__init__(**kwargs)
-        self._history: list[str] = []
+        self._history: list[str] = load_prompt_history()
         self._history_idx: int = -1
         self._draft: str = ""
+
+    @property
+    def value(self) -> str:
+        return self.text
+
+    @value.setter
+    def value(self, new_value: str) -> None:
+        self.load_text(new_value)
+        lines = new_value.split("\n")
+        last_row = max(0, len(lines) - 1)
+        self.move_cursor((last_row, len(lines[-1])))
+        self.sync_height()
+
+    @property
+    def cursor_position(self) -> int:
+        row, col = self.cursor_location
+        lines = self.text.split("\n")
+        offset = sum(len(lines[i]) + 1 for i in range(min(row, len(lines))))
+        return offset + col
+
+    @cursor_position.setter
+    def cursor_position(self, pos: int) -> None:
+        text = self.text
+        clamped = max(0, min(len(text), pos))
+        prefix = text[:clamped]
+        row = prefix.count("\n")
+        last_nl = prefix.rfind("\n")
+        col = clamped if last_nl == -1 else (clamped - last_nl - 1)
+        self.move_cursor((row, col))
+
+    def sync_height(self) -> None:
+        line_count = max(1, self.text.count("\n") + 1)
+        target_h = min(6, line_count)
+        self.styles.height = target_h
 
     def record_history(self, value: str) -> None:
         cleaned = value.strip()
@@ -797,39 +1243,51 @@ class CommandInput(Input):
             return
         if not self._history or self._history[-1] != cleaned:
             self._history.append(cleaned)
+        append_prompt_history(cleaned)
         self._history_idx = -1
         self._draft = ""
 
-    def on_key(self, event: events.Key) -> None:
+    async def _on_key(self, event: events.Key) -> None:
+        if event.key == "enter":
+            event.prevent_default()
+            event.stop()
+            self.post_message(self.Submitted(self, self.text))
+            return
+
+        if event.key in ("shift+enter", "ctrl+j", "alt+enter"):
+            event.prevent_default()
+            event.stop()
+            self.insert("\n")
+            self.sync_height()
+            return
+
         if event.key == "tab":
             event.prevent_default()
             event.stop()
             self.post_message(self.TabComplete())
             return
 
-        if event.key == "up":
-            if not self._history:
-                return
-            event.prevent_default()
-            event.stop()
+        await super()._on_key(event)
+
+    def action_cursor_up(self, select: bool = False) -> None:
+        if not select and self.cursor_location[0] == 0 and self._history:
             if self._history_idx == -1:
-                self._draft = self.value
+                self._draft = self.text
                 self._history_idx = len(self._history) - 1
             elif self._history_idx > 0:
                 self._history_idx -= 1
             self.value = self._history[self._history_idx]
-            self.cursor_position = len(self.value)
             return
+        super().action_cursor_up(select=select)
 
-        if event.key == "down":
-            if self._history_idx == -1:
-                return
-            event.prevent_default()
-            event.stop()
+    def action_cursor_down(self, select: bool = False) -> None:
+        last_row = max(0, self.text.count("\n"))
+        if not select and self.cursor_location[0] >= last_row and self._history_idx != -1:
             if self._history_idx < len(self._history) - 1:
                 self._history_idx += 1
                 self.value = self._history[self._history_idx]
             else:
                 self._history_idx = -1
                 self.value = self._draft
-            self.cursor_position = len(self.value)
+            return
+        super().action_cursor_down(select=select)

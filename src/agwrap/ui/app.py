@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from pathlib import Path
 
 from rich.text import Text
@@ -12,9 +13,10 @@ from textual.command import DiscoveryHit, Hit, Hits, Provider
 from textual.containers import Horizontal, Vertical
 from textual.theme import Theme
 from textual.timer import Timer
-from textual.widgets import Footer, ListView, RichLog, Static
+from textual.widgets import Footer, ListView, RichLog, Static, TextArea
 
 from agwrap.adapters import ADAPTERS, WRAPPER_COMMANDS, AgentAdapter, AgentCommand
+from agwrap.files import fuzzy_match_files, list_workspace_files
 from agwrap.git_diff import (
     FileChange,
     RepoState,
@@ -29,6 +31,7 @@ from agwrap.session import ACTIVE_STATES, AgentSession, AgentState
 from agwrap.ui.ascii_fx import AtmosphericRichLog
 from agwrap.ui.widgets import (
     AgentLauncherModal,
+    AskUserQuestionModal,
     CommandInput,
     ConfirmRevertModal,
     DiffExplorerPane,
@@ -37,8 +40,11 @@ from agwrap.ui.widgets import (
     SessionsModal,
     StatusBanner,
     ThinkingPanel,
+    ToolOutputsModal,
     TurnStatusLine,
 )
+
+_AT_TOKEN_RE = re.compile(r"(?:^|\s)@([^\s]*)$")
 
 OBSIDIAN_THEME = Theme(
     name="obsidian",
@@ -79,6 +85,7 @@ class _NullTransport:
     session_id = None
 
     def resize(self, rows: int, cols: int) -> None:
+        del rows, cols
         return None
 
 
@@ -90,16 +97,19 @@ class AgWrapCommandProvider(Provider):
         assert isinstance(app, AgWrapApp)
         entries: list[tuple[str, str, object]] = [
             ("Session: Open Sessions Modal", "View & switch parallel sessions (Ctrl+S)", app.action_open_sessions),
-            ("Session: New Parallel Session", "Open Agent Launcher to spawn a parallel agent (Ctrl+N)", app.action_new_session),
+            ("Session: New Parallel Session", "Open Agent Launcher for Claude / agy (Ctrl+N)", app.action_new_session),
             ("Session: Close Active Session", "Stop and close the active session", app.action_close_session),
+            ("Agent: Cycle Permission Mode", "Cycle execution/permission mode (Shift+Tab)", app.action_cycle_permission_mode),
+            ("View: Inspect Tool Outputs", "Open full tool outputs modal (Ctrl+O)", app.action_open_tools),
             ("View: Toggle Diff Drawer", "Expand or collapse right Diff drawer (Ctrl+D)", app.action_toggle_diff),
             ("View: Toggle Fullscreen Diff", "Expand Diff view to fullscreen", lambda: app._apply_diff_state(open=True, fullscreen=not app._diff_fullscreen)),
             ("View: Toggle Thought Trail", "Expand or collapse the agent thinking block (Ctrl+T)", app.action_toggle_thinking),
             ("Git: Refresh Diffs", "Force rescan Git status & diffs (Ctrl+R)", app.action_refresh_diffs),
             ("Git: Stage / Unstage File", "Toggle stage state for selected file", app.action_stage_toggle),
             ("Git: Revert Selected File", "Discard edits or delete untracked file", app.action_revert_selected),
+            ("Agent: Interrupt Turn", "Interrupt the active agent turn (Ctrl+X)", app.action_interrupt_agent),
+            ("Agent: Clear Prompt Queue", "Discard queued prompts for active session", lambda: app._handle_queue_cmd("clear")),
             ("Agent: Restart Active", "Stop and respawn the active agent process", app.action_restart_agent),
-            ("Agent: Interrupt (SIGINT)", "Send Ctrl+C / SIGINT to the active agent (Ctrl+X)", app.action_interrupt_agent),
             ("Agent: Stop Active", "Terminate the active agent process", app.action_stop_agent),
             ("Agent: Start Active", "Start the active agent if stopped", app.action_start_agent),
             ("View: Clear Stream", "Clear the active session output stream (Ctrl+L)", app.action_clear_stream),
@@ -140,7 +150,7 @@ class AgWrapCommandProvider(Provider):
 
 
 class AgWrapApp(App[None]):
-    """Matte-black, keyboard-first multi-session terminal wrapper."""
+    """Matte-black, keyboard-first multi-session terminal wrapper for Claude Code & agy."""
 
     TITLE = "agwrap"
     CSS_PATH = "styles.tcss"
@@ -149,6 +159,8 @@ class AgWrapApp(App[None]):
     BINDINGS = [
         Binding("ctrl+s", "open_sessions", "Sessions", priority=True),
         Binding("ctrl+n", "new_session", "New", priority=True),
+        Binding("shift+tab", "cycle_permission_mode", "Mode", priority=True),
+        Binding("ctrl+o", "open_tools", "Tools", priority=True),
         Binding("ctrl+d", "toggle_diff", "Diff", priority=True),
         Binding("ctrl+t", "toggle_thinking", "Thought", priority=True),
         Binding("ctrl+x", "interrupt_agent", "Stop", priority=True),
@@ -156,6 +168,7 @@ class AgWrapApp(App[None]):
         Binding("ctrl+l", "clear_stream", "Clear", show=False, priority=True),
         Binding("f2", "cycle_focus", "Focus", priority=True),
         Binding("ctrl+q", "quit", "Quit", priority=True),
+        Binding("escape", "handle_escape", "Esc", show=False),
         Binding("alt+1", "switch_slot(0)", "S1", show=False, priority=True),
         Binding("alt+2", "switch_slot(1)", "S2", show=False, priority=True),
         Binding("alt+3", "switch_slot(2)", "S3", show=False, priority=True),
@@ -175,6 +188,11 @@ class AgWrapApp(App[None]):
         transport_override: str | None = None,
         model: str | None = None,
         permission_mode: str | None = None,
+        continue_session: bool = False,
+        resume_id: str | None = None,
+        effort: str | None = None,
+        sandbox: bool = False,
+        debug_log: Path | None = None,
         open_launcher: bool = False,
     ) -> None:
         super().__init__()
@@ -187,6 +205,11 @@ class AgWrapApp(App[None]):
         self._initial_transport = transport_override
         self._initial_model = model
         self._initial_permission_mode = permission_mode
+        self._initial_continue = continue_session
+        self._initial_resume_id = resume_id
+        self._initial_effort = effort
+        self._initial_sandbox = sandbox
+        self._initial_debug_log = debug_log
         self._open_launcher = open_launcher or (adapter is None)
 
         self.sessions: list[AgentSession] = []
@@ -201,6 +224,7 @@ class AgWrapApp(App[None]):
             files=[],
             fingerprint="",
         )
+        self._workspace_files: list[str] = []
         self._selected_path: str | None = None
         self._current_hunk_lines: list[int] = []
         self._current_hunk_idx: int = -1
@@ -214,6 +238,7 @@ class AgWrapApp(App[None]):
         self._refresh_in_flight: bool = False
         self._unmounting: bool = False
         self._matching_commands: list[AgentCommand] = []
+        self._matching_files: list[str] = []
 
     @property
     def active_session(self) -> AgentSession | None:
@@ -229,7 +254,7 @@ class AgWrapApp(App[None]):
         sess = self.active_session
         if sess is not None:
             return sess.adapter
-        return self._initial_adapter or ADAPTERS["mock"]
+        return self._initial_adapter or ADAPTERS["claude"]
 
     @property
     def transport(self):
@@ -282,14 +307,14 @@ class AgWrapApp(App[None]):
                 yield Static("❯", id="prompt-prefix")
                 yield CommandInput(
                     id="command-input",
-                    placeholder="Prompt, /agent-cmd, :cmd (:help), Ctrl+S sessions, Ctrl+P palette...",
-                    compact=True,
+                    placeholder="Prompt (Shift+Enter/Ctrl+J newline), @file, /cmd, :cmd (:help)...",
                 )
         yield Footer()
 
     async def on_mount(self) -> None:
         self._apply_diff_state(open=False, fullscreen=False)
         await self.refresh_git_state(force=True)
+        self._workspace_files = await list_workspace_files(self.cwd)
         self._poll_timer = self.set_interval(1.5, self._periodic_git_poll)
 
         if self._initial_adapter is not None and not self._open_launcher:
@@ -299,6 +324,11 @@ class AgWrapApp(App[None]):
                 transport_override=self._initial_transport,
                 model=self._initial_model,
                 permission_mode=self._initial_permission_mode,
+                continue_session=self._initial_continue,
+                resume_id=self._initial_resume_id,
+                effort=self._initial_effort,
+                sandbox=self._initial_sandbox,
+                debug_log=self._initial_debug_log,
             )
             self.query_one("#command-input", CommandInput).focus()
         else:
@@ -336,6 +366,8 @@ class AgWrapApp(App[None]):
                 adapter=adapter,
                 model=result.get("model"),
                 permission_mode=result.get("permission_mode"),
+                continue_session=bool(result.get("continue_session")),
+                resume_id=result.get("resume_id"),
             ),
             exclusive=False,
         )
@@ -345,12 +377,19 @@ class AgWrapApp(App[None]):
         adapter: AgentAdapter,
         model: str | None,
         permission_mode: str | None,
+        continue_session: bool = False,
+        resume_id: str | None = None,
     ) -> None:
         await self.create_session(
             adapter=adapter,
             cmd=list(adapter.default_cmd),
             model=model,
             permission_mode=permission_mode,
+            continue_session=continue_session,
+            resume_id=resume_id,
+            effort=self._initial_effort,
+            sandbox=self._initial_sandbox,
+            debug_log=self._initial_debug_log,
         )
         if not self._unmounting:
             self.query_one("#command-input", CommandInput).focus()
@@ -362,6 +401,11 @@ class AgWrapApp(App[None]):
         transport_override: str | None = None,
         model: str | None = None,
         permission_mode: str | None = None,
+        continue_session: bool = False,
+        resume_id: str | None = None,
+        effort: str | None = None,
+        sandbox: bool = False,
+        debug_log: Path | None = None,
         title: str | None = None,
     ) -> AgentSession:
         self._session_counter += 1
@@ -377,6 +421,11 @@ class AgWrapApp(App[None]):
             transport_override=transport_override,
             model=model,
             permission_mode=permission_mode,
+            continue_session=continue_session,
+            resume_id=resume_id,
+            effort=effort,
+            sandbox=sandbox,
+            debug_log=debug_log,
         )
         self.sessions.append(session)
         await self.switch_session(sid)
@@ -412,12 +461,20 @@ class AgWrapApp(App[None]):
         inp = self.query_one("#command-input", CommandInput)
         self._update_suggestions(inp.value)
 
-        if target.pending_permission is not None and not isinstance(self.screen, PermissionModal):
+        if target.pending_question is not None and not isinstance(
+            self.screen, (PermissionModal, AskUserQuestionModal)
+        ):
+            self._prompt_session_question(target)
+        elif target.pending_permission is not None and not isinstance(
+            self.screen, (PermissionModal, AskUserQuestionModal)
+        ):
             self._prompt_session_permission(target)
 
     async def _switch_and_focus(self, session_id: str) -> None:
         await self.switch_session(session_id)
-        if not self._unmounting and not isinstance(self.screen, PermissionModal):
+        if not self._unmounting and not isinstance(
+            self.screen, (PermissionModal, AskUserQuestionModal)
+        ):
             self.query_one("#command-input", CommandInput).focus()
 
     def _sync_banner_timer(self) -> None:
@@ -445,7 +502,8 @@ class AgWrapApp(App[None]):
             return
         preview = previews.first(Static)
         if session is not None and session.delta_buf:
-            preview.update(session.delta_buf)
+            tail = "\n".join(session.delta_buf.splitlines()[-6:])
+            preview.update(tail)
             preview.add_class("visible")
         else:
             preview.update("")
@@ -468,7 +526,7 @@ class AgWrapApp(App[None]):
             self.call_later(self.refresh_git_state, True, True)
 
         if session.id != self._active_session_id:
-            if kind in ("state", "permission", "exit"):
+            if kind in ("state", "permission", "question", "exit"):
                 if session.state in (AgentState.IDLE, AgentState.PERMISSION, AgentState.EXITED):
                     session.unread = True
                 self._update_banner()
@@ -503,6 +561,16 @@ class AgWrapApp(App[None]):
             self._sync_turn_status(session)
             self._update_banner()
             self._prompt_session_permission(session)
+        elif kind == "question":
+            streams = self.query("#agent-stream")
+            if streams:
+                streams.first(AtmosphericRichLog).set_agent_state(
+                    AgentState.PERMISSION,
+                    detail=session.state_detail,
+                )
+            self._sync_turn_status(session)
+            self._update_banner()
+            self._prompt_session_question(session)
         elif kind == "exit":
             self._sync_turn_status(session)
             self._update_banner()
@@ -510,7 +578,7 @@ class AgWrapApp(App[None]):
     def _prompt_session_permission(self, session: AgentSession) -> None:
         if self._unmounting or session.pending_permission is None:
             return
-        if isinstance(self.screen, PermissionModal):
+        if isinstance(self.screen, (PermissionModal, AskUserQuestionModal)):
             return
 
         req = session.pending_permission
@@ -526,6 +594,21 @@ class AgWrapApp(App[None]):
             )
 
         self.push_screen(PermissionModal(req), _on_decision)
+
+    def _prompt_session_question(self, session: AgentSession) -> None:
+        if self._unmounting or session.pending_question is None:
+            return
+        if isinstance(self.screen, (PermissionModal, AskUserQuestionModal)):
+            return
+
+        req = session.pending_question
+
+        def _on_answers(answers: dict[str, str] | None) -> None:
+            if self._unmounting:
+                return
+            self.run_worker(session.respond_question(answers), exclusive=False)
+
+        self.push_screen(AskUserQuestionModal(req), _on_answers)
 
     def _update_banner(self) -> None:
         if self._unmounting:
@@ -559,6 +642,9 @@ class AgWrapApp(App[None]):
             repo=self._repo_state,
             transport_label=sess.transport.transport_name,
             model=sess.model,
+            permission_mode=sess.permission_mode,
+            context_pct=sess.context_pct,
+            queue_len=len(sess.prompt_queue),
             stats_label=sess.stats_label,
             layout_label=layout_label,
             sessions=self.sessions,
@@ -611,6 +697,7 @@ class AgWrapApp(App[None]):
             self._update_banner()
             if changed:
                 await self._render_file_list()
+                self._workspace_files = await list_workspace_files(self.cwd)
         finally:
             self._refresh_in_flight = False
 
@@ -695,66 +782,124 @@ class AgWrapApp(App[None]):
         return files[0]
 
     async def on_list_view_highlighted(self, event: ListView.Highlighted) -> None:
-        if isinstance(event.item, FileChangeItem):
+        if event.list_view.id == "file-list" and isinstance(event.item, FileChangeItem):
             self._selected_path = event.item.change.path
             await self._render_selected_diff(event.item.change)
 
     async def on_list_view_selected(self, event: ListView.Selected) -> None:
-        if isinstance(event.item, FileChangeItem):
+        if event.list_view.id == "file-list" and isinstance(event.item, FileChangeItem):
             self._selected_path = event.item.change.path
             await self._render_selected_diff(event.item.change)
 
-    def on_input_changed(self, event: CommandInput.Changed) -> None:
-        if event.input.id != "command-input":
+    def on_text_area_changed(self, event: TextArea.Changed) -> None:
+        if event.text_area.id != "command-input":
             return
-        self._update_suggestions(event.value)
+        if isinstance(event.text_area, CommandInput):
+            event.text_area.sync_height()
+        self._update_suggestions(event.text_area.text)
 
     def _update_suggestions(self, value: str) -> None:
         bar = self.query_one("#suggestions", Static)
         stripped = value.lstrip()
-        token = stripped.split(maxsplit=1)[0] if stripped else ""
 
-        candidates: list[AgentCommand] = []
-        if stripped.startswith("/") and " " not in stripped:
-            candidates = [
-                c for c in self.available_agent_commands() if c.name.startswith(token.lower())
-            ]
-        elif stripped.startswith(":") and " " not in stripped:
-            candidates = [
-                c for c in WRAPPER_COMMANDS if c.name.startswith(token.lower())
-            ]
+        # Single-line /agent or :wrapper command suggestions
+        if "\n" not in value and stripped:
+            token = stripped.split(maxsplit=1)[0]
+            if stripped.startswith("/") and " " not in stripped:
+                candidates = [
+                    c for c in self.available_agent_commands() if c.name.startswith(token.lower())
+                ]
+                self._matching_commands = candidates
+                self._matching_files = []
+                if candidates:
+                    preview = Text()
+                    preview.append("Tab ↹  ", style="bold #fafafa")
+                    for idx, cmd in enumerate(candidates[:5]):
+                        if idx > 0:
+                            preview.append("  │  ", style="#3f3f46")
+                        preview.append(cmd.name, style="bold #e4e4e7")
+                        if cmd.arg_hint:
+                            preview.append(f" {cmd.arg_hint}", style="#52525b")
+                        preview.append(f" {cmd.description}", style="#a1a1aa")
+                    if len(candidates) > 5:
+                        preview.append(f"  (+{len(candidates) - 5} more)", style="#52525b")
+                    bar.update(preview)
+                    bar.add_class("visible")
+                    return
+            elif stripped.startswith(":") and " " not in stripped:
+                candidates = [
+                    c for c in WRAPPER_COMMANDS if c.name.startswith(token.lower())
+                ]
+                self._matching_commands = candidates
+                self._matching_files = []
+                if candidates:
+                    preview = Text()
+                    preview.append("Tab ↹  ", style="bold #fafafa")
+                    for idx, cmd in enumerate(candidates[:5]):
+                        if idx > 0:
+                            preview.append("  │  ", style="#3f3f46")
+                        preview.append(cmd.name, style="bold #4ade80")
+                        if cmd.arg_hint:
+                            preview.append(f" {cmd.arg_hint}", style="#52525b")
+                        preview.append(f" {cmd.description}", style="#a1a1aa")
+                    if len(candidates) > 5:
+                        preview.append(f"  (+{len(candidates) - 5} more)", style="#52525b")
+                    bar.update(preview)
+                    bar.add_class("visible")
+                    return
 
-        self._matching_commands = candidates
-        if not candidates:
-            bar.remove_class("visible")
-            bar.update("")
-            return
+        # @file fuzzy suggestions near cursor
+        inp = self.query_one("#command-input", CommandInput)
+        before_cursor = value[: inp.cursor_position] if value else ""
+        match = _AT_TOKEN_RE.search(before_cursor)
+        if match and self._workspace_files:
+            file_matches = fuzzy_match_files(match.group(1), self._workspace_files, limit=5)
+            self._matching_commands = []
+            self._matching_files = file_matches
+            if file_matches:
+                preview = Text()
+                preview.append("Tab ↹  ", style="bold #fafafa")
+                for idx, rel in enumerate(file_matches):
+                    if idx > 0:
+                        preview.append("  │  ", style="#3f3f46")
+                    preview.append(f"@{rel}", style="bold #4ade80" if idx == 0 else "#d4d4d8")
+                bar.update(preview)
+                bar.add_class("visible")
+                return
 
-        preview = Text()
-        preview.append("Tab ↹  ", style="bold #fafafa")
-        for idx, cmd in enumerate(candidates[:5]):
-            if idx > 0:
-                preview.append("  │  ", style="#3f3f46")
-            preview.append(cmd.name, style="bold #4ade80" if cmd.name.startswith(":") else "bold #e4e4e7")
-            if cmd.arg_hint:
-                preview.append(f" {cmd.arg_hint}", style="#52525b")
-            preview.append(f" {cmd.description}", style="#a1a1aa")
-        if len(candidates) > 5:
-            preview.append(f"  (+{len(candidates) - 5} more)", style="#52525b")
-
-        bar.update(preview)
-        bar.add_class("visible")
+        self._matching_commands = []
+        self._matching_files = []
+        bar.remove_class("visible")
+        bar.update("")
 
     def on_command_input_tab_complete(self, _event: CommandInput.TabComplete) -> None:
-        if not self._matching_commands:
-            return
-        cmd = self._matching_commands[0]
         inp = self.query_one("#command-input", CommandInput)
-        suffix = " " if cmd.takes_args else ""
-        inp.value = f"{cmd.name}{suffix}"
-        inp.cursor_position = len(inp.value)
+        if self._matching_commands:
+            cmd = self._matching_commands[0]
+            suffix = " " if cmd.takes_args else ""
+            inp.value = f"{cmd.name}{suffix}"
+            inp.cursor_position = len(inp.value)
+            return
 
-    async def on_input_submitted(self, event: CommandInput.Submitted) -> None:
+        if self._matching_files:
+            pos = inp.cursor_position
+            text = inp.text
+            before = text[:pos]
+            after = text[pos:]
+            match = _AT_TOKEN_RE.search(before)
+            if not match:
+                return
+            at_pos = before.rfind("@")
+            if at_pos < 0:
+                return
+            inserted = f"@{self._matching_files[0]} "
+            new_before = before[:at_pos] + inserted
+            inp.load_text(new_before + after)
+            inp.cursor_position = len(new_before)
+            inp.sync_height()
+            self._update_suggestions(inp.text)
+
+    async def on_command_input_submitted(self, event: CommandInput.Submitted) -> None:
         if event.input.id != "command-input":
             return
         raw = event.value.strip()
@@ -766,7 +911,7 @@ class AgWrapApp(App[None]):
             return
 
         inp.record_history(raw)
-        if raw.startswith(":"):
+        if raw.startswith(":") and "\n" not in raw:
             await self._dispatch_wrapper_command(raw)
         else:
             self.send_to_agent(raw)
@@ -783,6 +928,23 @@ class AgWrapApp(App[None]):
             self._write_wrapper_note("No active session. Press Ctrl+N to launch an agent.", error=True)
             return
         self.run_worker(sess.send_user_input(text), exclusive=False)
+
+    def _handle_queue_cmd(self, arg: str) -> None:
+        sess = self.active_session
+        if sess is None:
+            self._write_wrapper_note("No active session.", error=True)
+            return
+        if arg.lower() == "clear":
+            cleared = sess.clear_queue()
+            self._write_wrapper_note(f"Cleared {cleared} queued prompt(s).")
+            return
+        if not sess.prompt_queue:
+            self._write_wrapper_note("Prompt queue is empty.")
+            return
+        self._write_wrapper_note(f"{len(sess.prompt_queue)} queued prompt(s):")
+        for idx, item in enumerate(sess.prompt_queue, start=1):
+            preview = item.splitlines()[0][:80]
+            self._write_wrapper_note(f"  [{idx}] {preview}")
 
     async def _dispatch_wrapper_command(self, raw: str) -> None:
         parts = raw.split(maxsplit=1)
@@ -806,6 +968,24 @@ class AgWrapApp(App[None]):
                 self._write_wrapper_note(f"Session renamed to «{arg}».")
         elif cmd == ":thought":
             self.action_toggle_thinking()
+        elif cmd == ":tools":
+            self.action_open_tools()
+        elif cmd == ":model":
+            if self.active_session is not None:
+                await self.active_session.switch_model(arg)
+        elif cmd == ":mode":
+            if self.active_session is not None:
+                if arg:
+                    await self.active_session.switch_permission_mode(arg)
+                else:
+                    self.action_cycle_permission_mode()
+        elif cmd == ":resume":
+            if not arg:
+                self._write_wrapper_note("Usage: :resume <session-id>", error=True)
+            elif self.active_session is not None:
+                await self.active_session.resume_conversation(arg)
+        elif cmd == ":queue":
+            self._handle_queue_cmd(arg)
         elif cmd == ":refresh":
             await self.action_refresh_diffs()
             self._write_wrapper_note("Git status and diffs refreshed.")
@@ -980,6 +1160,38 @@ class AgWrapApp(App[None]):
             _on_modal_result,
         )
 
+    def action_open_tools(self) -> None:
+        if isinstance(self.screen, ToolOutputsModal):
+            return
+        sess = self.active_session
+        records = sess.tool_records if sess is not None else []
+
+        def _on_close(_result: None) -> None:
+            if not self._unmounting:
+                self.query_one("#command-input", CommandInput).focus()
+
+        self.push_screen(ToolOutputsModal(records), _on_close)
+
+    def action_cycle_permission_mode(self) -> None:
+        sess = self.active_session
+        if sess is None:
+            return
+        modes = sess.adapter.permission_modes or ("default",)
+        current = sess.permission_mode or sess.adapter.default_permission_mode
+        if current in modes:
+            nxt = modes[(modes.index(current) + 1) % len(modes)]
+        else:
+            nxt = modes[0]
+        self.run_worker(sess.switch_permission_mode(nxt), exclusive=False)
+
+    def action_handle_escape(self) -> None:
+        if self._diff_focused():
+            return
+        sess = self.active_session
+        inp = self.query_one("#command-input", CommandInput)
+        if sess is not None and sess.state in ACTIVE_STATES and not inp.value.strip():
+            self.run_worker(sess.interrupt_turn(), exclusive=False)
+
     def action_toggle_thinking(self) -> None:
         sess = self.active_session
         if sess is None or sess.last_thinking is None:
@@ -1073,7 +1285,7 @@ class AgWrapApp(App[None]):
         if sess is None or not sess.transport.is_running:
             self._write_wrapper_note("Active agent process is not running.", error=True)
             return
-        sess.interrupt()
+        self.run_worker(sess.interrupt_turn(), exclusive=False)
 
     async def action_stop_agent(self) -> None:
         sess = self.active_session

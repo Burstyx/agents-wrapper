@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import shlex
 import shutil
-import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -21,14 +20,15 @@ class AgentCommand:
 
 @dataclass(frozen=True)
 class AgentAdapter:
-    """Describes how agwrap launches, feeds, and parses a background CLI agent."""
+    """Describes how agwrap launches and controls a background CLI agent."""
 
     name: str
     display_name: str
     default_cmd: list[str]
     commands: list[AgentCommand] = field(default_factory=list)
-    transport: str = "pty"
-    disable_pty_echo: bool = True
+    transport: str = "claude-stream"
+    permission_modes: tuple[str, ...] = ()
+    default_permission_mode: str = "default"
     file_change_keywords: tuple[str, ...] = (
         "modified",
         "created",
@@ -45,48 +45,23 @@ class AgentAdapter:
 
 
 ADAPTERS: dict[str, AgentAdapter] = {
-    "mock": AgentAdapter(
-        name="mock",
-        display_name="Mock Agent (PoC Demo)",
-        default_cmd=[sys.executable, "-m", "agwrap.mock_agent"],
-        transport="mock-stream",
-        commands=[
-            AgentCommand("/help", "Show mock agent commands"),
-            AgentCommand("/status", "Inspect workspace & simulated context"),
-            AgentCommand(
-                "/demo-edit",
-                "Create or modify a file to test live Git diffs",
-                takes_args=True,
-                arg_hint="[filename]",
-            ),
-            AgentCommand(
-                "/plan",
-                "Generate a simulated implementation plan",
-                takes_args=True,
-                arg_hint="<task>",
-            ),
-            AgentCommand(
-                "/explain",
-                "Explain a topic or concept",
-                takes_args=True,
-                arg_hint="<topic>",
-            ),
-            AgentCommand("/clear", "Reset simulated agent session"),
-        ],
-    ),
     "claude": AgentAdapter(
         name="claude",
         display_name="Claude Code",
         default_cmd=["claude"],
         transport="claude-stream",
+        permission_modes=("default", "acceptEdits", "plan", "auto", "bypassPermissions"),
+        default_permission_mode="default",
         commands=[
             AgentCommand("/help", "Show Claude Code help"),
-            AgentCommand("/clear", "Clear conversation history"),
-            AgentCommand("/compact", "Compact conversation context"),
+            AgentCommand("/clear", "Clear conversation and start fresh"),
+            AgentCommand("/compact", "Compact conversation context", takes_args=True, arg_hint="[instructions]"),
             AgentCommand("/cost", "Show token & cost usage"),
             AgentCommand("/context", "Inspect current context usage"),
-            AgentCommand("/model", "Switch or view model", takes_args=True, arg_hint="[model]"),
+            AgentCommand("/model", "Switch or view model", takes_args=True, arg_hint="<model>"),
+            AgentCommand("/mode", "Switch permission mode", takes_args=True, arg_hint="[mode]"),
             AgentCommand("/effort", "Set reasoning effort", takes_args=True, arg_hint="[level]"),
+            AgentCommand("/plan", "Enter or outline a plan", takes_args=True, arg_hint="[task]"),
             AgentCommand("/review", "Ask Claude to review changes"),
             AgentCommand("/status", "Show session & account status"),
         ],
@@ -96,9 +71,11 @@ ADAPTERS: dict[str, AgentAdapter] = {
         display_name="Antigravity CLI (agy)",
         default_cmd=["agy"],
         transport="agy-stream",
+        permission_modes=("auto", "accept-edits", "plan", "default", "bypassPermissions"),
+        default_permission_mode="auto",
         commands=[
             AgentCommand("/plan", "Create a step-by-step plan", takes_args=True, arg_hint="<task>"),
-            AgentCommand("/compact", "Compact conversation context"),
+            AgentCommand("/compact", "Compact conversation context", takes_args=True, arg_hint="[msg]"),
             AgentCommand("/boost", "Enable deep reasoning for a prompt", takes_args=True, arg_hint="<task>"),
             AgentCommand("/grill-me", "Interactive interview to resolve design decisions", takes_args=True, arg_hint="[topic]"),
             AgentCommand("/goal", "Execute an autonomous goal", takes_args=True, arg_hint="<goal>"),
@@ -107,50 +84,16 @@ ADAPTERS: dict[str, AgentAdapter] = {
             AgentCommand("/swarm", "Coordinate parallel worker agents", takes_args=True, arg_hint="<task>"),
             AgentCommand("/teamwork", "Run multi-agent project team", takes_args=True, arg_hint="<task>"),
             AgentCommand("/browser", "Use browser automation", takes_args=True, arg_hint="<task>"),
+            AgentCommand("/clear", "Clear conversation and start fresh"),
+            AgentCommand("/model", "Switch model (or list available models)", takes_args=True, arg_hint="[model]"),
+            AgentCommand("/mode", "Switch execution mode", takes_args=True, arg_hint="[mode]"),
+            AgentCommand("/effort", "Set reasoning effort", takes_args=True, arg_hint="[level]"),
             AgentCommand("/models", "List available Antigravity model slugs (sidecar)"),
             AgentCommand("/usage", "Show model quotas & usage (sidecar)"),
             AgentCommand("/credits", "Show AI credits balance (sidecar)"),
             AgentCommand("/agents", "List configured subagents (sidecar)"),
+            AgentCommand("/conversations", "List saved conversations (sidecar)"),
             AgentCommand("/changelog", "Show Antigravity CLI changelog (sidecar)"),
-        ],
-    ),
-    "aider": AgentAdapter(
-        name="aider",
-        display_name="Aider",
-        default_cmd=["aider"],
-        transport="pty",
-        commands=[
-            AgentCommand("/help", "Show Aider commands"),
-            AgentCommand("/add", "Add files to chat context", takes_args=True, arg_hint="<files>"),
-            AgentCommand("/drop", "Drop files from chat context", takes_args=True, arg_hint="<files>"),
-            AgentCommand("/diff", "Show changes since last message"),
-            AgentCommand("/undo", "Undo last Aider commit"),
-            AgentCommand("/commit", "Commit pending changes", takes_args=True, arg_hint="[msg]"),
-            AgentCommand("/model", "Switch model", takes_args=True, arg_hint="<model>"),
-            AgentCommand("/clear", "Clear chat history"),
-        ],
-    ),
-    "codex": AgentAdapter(
-        name="codex",
-        display_name="Codex CLI",
-        default_cmd=["codex"],
-        transport="pty",
-        commands=[
-            AgentCommand("/help", "Show Codex CLI commands"),
-            AgentCommand("/model", "Select model", takes_args=True, arg_hint="[model]"),
-            AgentCommand("/approvals", "Inspect or update approval mode"),
-            AgentCommand("/compact", "Compact conversation history"),
-            AgentCommand("/status", "Show session status"),
-            AgentCommand("/diff", "Show git diff from Codex"),
-        ],
-    ),
-    "generic": AgentAdapter(
-        name="generic",
-        display_name="Generic PTY Process",
-        default_cmd=["bash"],
-        transport="pty",
-        commands=[
-            AgentCommand("/help", "Forward /help to process"),
         ],
     ),
 }
@@ -162,6 +105,11 @@ WRAPPER_COMMANDS: list[AgentCommand] = [
     AgentCommand(":rename", "Rename active session", takes_args=True, arg_hint="<title>"),
     AgentCommand(":sessions", "Open parallel sessions modal (Ctrl+S)"),
     AgentCommand(":thought", "Expand/collapse the agent thought trail (Ctrl+T)"),
+    AgentCommand(":tools", "Inspect full tool call outputs (Ctrl+O)"),
+    AgentCommand(":model", "Switch active model", takes_args=True, arg_hint="<slug>"),
+    AgentCommand(":mode", "Switch permission mode (Shift+Tab)", takes_args=True, arg_hint="[mode]"),
+    AgentCommand(":resume", "Resume conversation by ID", takes_args=True, arg_hint="<id>"),
+    AgentCommand(":queue", "Show or clear queued prompts", takes_args=True, arg_hint="[clear]"),
     AgentCommand(":refresh", "Force refresh Git status and diffs"),
     AgentCommand(":stage", "Stage the currently selected file"),
     AgentCommand(":unstage", "Unstage the currently selected file"),
@@ -169,7 +117,7 @@ WRAPPER_COMMANDS: list[AgentCommand] = [
     AgentCommand(":restart", "Restart the active agent process"),
     AgentCommand(":stop", "Stop the active agent process"),
     AgentCommand(":start", "Start the active agent process if stopped"),
-    AgentCommand(":interrupt", "Send SIGINT (Ctrl+C) to the active agent"),
+    AgentCommand(":interrupt", "Interrupt active turn (Ctrl+X)"),
     AgentCommand(":clear", "Clear the active session stream output"),
     AgentCommand(":diff", "Cycle diff layout (split / fullscreen / off)", takes_args=True, arg_hint="[full|split|off]"),
     AgentCommand(":quit", "Stop all agents cleanly and exit agwrap"),
@@ -180,25 +128,21 @@ def detect_installed_adapters() -> dict[str, bool]:
     """Return availability per adapter name based on PATH inspection."""
     availability: dict[str, bool] = {}
     for name, adapter in ADAPTERS.items():
-        if name == "mock":
-            availability[name] = True
-        elif adapter.default_cmd:
+        if adapter.default_cmd:
             availability[name] = shutil.which(adapter.default_cmd[0]) is not None
         else:
             availability[name] = False
     return availability
 
 
-def _infer_adapter_from_cmd(cmd: list[str]) -> str:
+def _infer_adapter_from_cmd(cmd: list[str]) -> str | None:
     if not cmd:
-        return "generic"
-    if "mock_agent" in " ".join(cmd):
-        return "mock"
+        return None
     binary = Path(cmd[0]).name.lower()
-    for candidate in ("claude", "agy", "aider", "codex"):
+    for candidate in ("claude", "agy"):
         if candidate in binary:
             return candidate
-    return "generic"
+    return None
 
 
 def resolve_adapter(
@@ -211,14 +155,18 @@ def resolve_adapter(
         if not cmd:
             raise ValueError("--cmd cannot be empty")
         chosen_name = adapter_name or _infer_adapter_from_cmd(cmd)
-        adapter = ADAPTERS.get(chosen_name)
-        if adapter is None:
+        if chosen_name is None or chosen_name not in ADAPTERS:
             raise ValueError(
-                f"Unknown adapter '{chosen_name}'. Available: {', '.join(ADAPTERS)}"
+                "Only 'claude' and 'agy' adapters are supported; pass --adapter claude|agy with --cmd."
             )
-        return adapter, cmd
+        return ADAPTERS[chosen_name], cmd
 
-    chosen_name = adapter_name or "mock"
+    if adapter_name is None:
+        installed = detect_installed_adapters()
+        chosen_name = next((n for n in ("claude", "agy") if installed.get(n)), "claude")
+    else:
+        chosen_name = adapter_name
+
     adapter = ADAPTERS.get(chosen_name)
     if adapter is None:
         raise ValueError(

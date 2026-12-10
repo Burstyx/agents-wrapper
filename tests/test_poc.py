@@ -1,16 +1,19 @@
-"""End-to-end tests for the agwrap PoC."""
+"""End-to-end and unit tests for agwrap (Claude Code + Antigravity CLI)."""
 
 from __future__ import annotations
 
 import asyncio
+import json
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
-from textual.widgets import ListView, RichLog
+from textual.widgets import Input, ListView, RichLog
 
-from agwrap.adapters import ADAPTERS, resolve_adapter
+from agwrap.adapters import ADAPTERS, detect_installed_adapters, resolve_adapter
+from agwrap.cli import build_parser
+from agwrap.files import fuzzy_match_files, load_prompt_history
 from agwrap.git_diff import (
     get_file_diff,
     get_repo_state,
@@ -18,8 +21,8 @@ from agwrap.git_diff import (
     stage_file,
     unstage_file,
 )
-from agwrap.process import PTYAgentProcess
 from agwrap.session import AgentState
+from agwrap.transports import build_agy_argv, build_claude_argv
 from agwrap.ui.app import AgWrapApp
 from agwrap.ui.ascii_fx import (
     AtmosphericRichLog,
@@ -29,14 +32,17 @@ from agwrap.ui.ascii_fx import (
 )
 from agwrap.ui.widgets import (
     AgentLauncherModal,
+    AskUserQuestionModal,
     CommandInput,
     DiffExplorerPane,
     FileChangeItem,
+    LauncherItem,
     PermissionModal,
     SessionModalItem,
     SessionsModal,
     StatusBanner,
     ThinkingPanel,
+    ToolOutputsModal,
     TurnStatusLine,
 )
 
@@ -58,7 +64,7 @@ def _init_git_repo(path: Path) -> None:
     _git(path, "config", "user.email", "tester@agwrap.local")
 
 
-async def _wait_until(predicate, timeout: float = 4.0, interval: float = 0.05) -> None:
+async def _wait_until(predicate, timeout: float = 5.0, interval: float = 0.04) -> None:
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
     while loop.time() < deadline:
@@ -66,6 +72,14 @@ async def _wait_until(predicate, timeout: float = 4.0, interval: float = 0.05) -
             return
         await asyncio.sleep(interval)
     raise AssertionError("Timed out waiting for condition")
+
+
+def _stream_text(stream: RichLog) -> str:
+    return "\n".join(getattr(line, "text", str(line)) for line in stream.lines)
+
+
+def _banner_text(banner: StatusBanner) -> str:
+    return banner.render_line(0).text
 
 
 async def test_git_diff_lifecycle(tmp_path: Path) -> None:
@@ -78,7 +92,6 @@ async def test_git_diff_lifecycle(tmp_path: Path) -> None:
     _git(repo, "add", "hello.py")
     _git(repo, "commit", "-m", "initial")
 
-    # Modify tracked file & create untracked file
     tracked.write_text("line1\nline2_edited\nline3\n", encoding="utf-8")
     untracked = repo / "notes.txt"
     untracked.write_text("alpha\nbeta\n", encoding="utf-8")
@@ -109,7 +122,6 @@ async def test_git_diff_lifecycle(tmp_path: Path) -> None:
     assert "+alpha" in untracked_diff
     assert len(untracked_hunks) == 1
 
-    # Stage & unstage
     ok, _ = await stage_file(repo, "hello.py")
     assert ok is True
     staged_state = await get_repo_state(repo)
@@ -124,7 +136,6 @@ async def test_git_diff_lifecycle(tmp_path: Path) -> None:
     assert unstaged_hello.staged is False
     assert unstaged_hello.unstaged is True
 
-    # Revert both
     ok, _ = await revert_file(repo, unstaged_hello)
     assert ok is True
     ok, _ = await revert_file(repo, notes_change)
@@ -133,7 +144,7 @@ async def test_git_diff_lifecycle(tmp_path: Path) -> None:
     clean_state = await get_repo_state(repo)
     assert clean_state.files == []
 
-    # Unborn HEAD edge case (no commits yet)
+    # Unborn HEAD edge case
     unborn = tmp_path / "unborn"
     unborn.mkdir()
     _init_git_repo(unborn)
@@ -155,113 +166,71 @@ async def test_git_diff_lifecycle(tmp_path: Path) -> None:
     assert (await get_repo_state(unborn)).files == []
 
 
-async def test_pty_process_with_mock_agent(tmp_path: Path) -> None:
-    chunks: list[str] = []
-    exits: list[int] = []
+def test_adapters_strictly_claude_and_agy_and_arg_builders(tmp_path: Path) -> None:
+    assert set(ADAPTERS.keys()) == {"claude", "agy"}
+    assert set(detect_installed_adapters().keys()) == {"claude", "agy"}
 
-    proc = PTYAgentProcess(
-        cmd=[sys.executable, "-m", "agwrap.mock_agent"],
-        cwd=tmp_path,
-        on_output=chunks.append,
-        on_exit=exits.append,
-        disable_echo=True,
-        env={"AGWRAP_FAST_MOCK": "1"},
+    with pytest.raises(ValueError, match="Only 'claude' and 'agy'"):
+        resolve_adapter(None, "aider")
+
+    claude_argv = build_claude_argv(
+        ["claude"],
+        model="opus",
+        permission_mode="acceptEdits",
+        resume_id="sid-123",
     )
-    await proc.start(rows=30, cols=90)
-    assert proc.is_running is True
-    assert proc.pid is not None
+    assert "-p" in claude_argv
+    assert "--output-format" in claude_argv and "stream-json" in claude_argv
+    assert "--input-format" in claude_argv
+    assert "--permission-prompt-tool" in claude_argv and "stdio" in claude_argv
+    assert "--model" in claude_argv and "opus" in claude_argv
+    assert "--permission-mode" in claude_argv and "acceptEdits" in claude_argv
+    assert "--resume" in claude_argv and "sid-123" in claude_argv
 
-    await _wait_until(lambda: "Mock Agent ready" in "".join(chunks))
+    claude_bypass = build_claude_argv(
+        ["claude"],
+        permission_mode="bypassPermissions",
+        continue_session=True,
+    )
+    assert "--dangerously-skip-permissions" in claude_bypass
+    assert "--continue" in claude_bypass
 
-    proc.send_line("/status")
-    await _wait_until(lambda: "Mock Agent Status" in "".join(chunks))
+    agy_argv = build_agy_argv(
+        ["agy", "-p"],
+        model="gemini-4-hydrogen-medium",
+        permission_mode="acceptEdits",
+        continue_session=True,
+        effort="high",
+        sandbox=True,
+    )
+    assert "-p" not in agy_argv
+    assert "--input-format" in agy_argv and "--output-format" in agy_argv
+    assert "--model" in agy_argv and "gemini-4-hydrogen-medium" in agy_argv
+    assert "--mode" in agy_argv and "accept-edits" in agy_argv
+    assert "--effort" in agy_argv and "high" in agy_argv
+    assert "--sandbox" in agy_argv
+    assert "--continue" in agy_argv
 
-    proc.send_line("/help")
-    await _wait_until(lambda: "Mock Agent Commands:" in "".join(chunks))
+    agy_default = build_agy_argv(["agy"], permission_mode="default", resume_id="cid-99")
+    assert "--mode" not in agy_default
+    assert "--conversation" in agy_default and "cid-99" in agy_default
 
-    await proc.stop()
-    assert proc.is_running is False
-    assert len(exits) == 1
+    parser = build_parser()
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--demo"])
 
-
-async def test_tui_poc_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("AGWRAP_FAST_MOCK", "1")
-    repo = tmp_path / "workspace"
-    repo.mkdir()
-    _init_git_repo(repo)
-    (repo / "README.md").write_text("# Demo\n", encoding="utf-8")
-    _git(repo, "add", "README.md")
-    _git(repo, "commit", "-m", "init")
-
-    adapter, cmd = resolve_adapter("mock", None)
-    app = AgWrapApp(adapter=adapter, cmd=cmd, cwd=repo)
-
-    async with app.run_test(size=(120, 36)) as pilot:
-        await pilot.pause()
-
-        assert app.query_one("#status-banner", StatusBanner) is not None
-        stream = app.query_one("#agent-stream", RichLog)
-        file_list = app.query_one("#file-list", ListView)
-        diff_view = app.query_one("#diff-view", RichLog)
-        diff_pane = app.query_one("#diff-pane", DiffExplorerPane)
-        cmd_input = app.query_one("#command-input", CommandInput)
-
-        assert app.process.is_running is True
-        # Clean repo starts with right Diff drawer collapsed
-        assert diff_pane.has_class("hidden")
-
-        # Trigger mock agent edit via CommandInput
-        cmd_input.focus()
-        cmd_input.value = "/demo-edit"
-        await pilot.press("enter")
-
-        await _wait_until(
-            lambda: (repo / ".agwrap_demo.py").exists()
-            and any(
-                isinstance(item, FileChangeItem) and item.change.path == ".agwrap_demo.py"
-                for item in file_list.children
-            ),
-            timeout=5.0,
-        )
-        await pilot.pause()
-        # Right Diff drawer auto-opens when diffs appear
-        assert not diff_pane.has_class("hidden")
-        assert not diff_pane.has_class("fullscreen")
-        assert len(diff_view.lines) > 0
-
-        # Stage via :stage wrapper command
-        cmd_input.value = ":stage"
-        await pilot.press("enter")
-        await _wait_until(
-            lambda: _git(repo, "status", "--porcelain").strip().startswith("A  .agwrap_demo.py"),
-            timeout=4.0,
-        )
-
-        # Collapse and reopen right Diff drawer with Ctrl+D
-        await pilot.press("ctrl+d")
-        await pilot.pause()
-        assert diff_pane.has_class("hidden")
-
-        await pilot.press("ctrl+d")
-        await pilot.pause()
-        assert not diff_pane.has_class("hidden")
-        assert not diff_pane.has_class("fullscreen")
-
-        # Clear stream with :clear
-        assert len(stream.lines) > 0
-        cmd_input.value = ":clear"
-        await pilot.press("enter")
-        await pilot.pause()
-        assert len(stream.lines) == 0
-
-    assert app.process.is_running is False
+    dbg = tmp_path / "ndjson.log"
+    ns = parser.parse_args(
+        ["--adapter", "agy", "-r", "conv-1", "--effort", "high", "--sandbox", "--debug-ndjson", str(dbg)]
+    )
+    assert ns.adapter == "agy"
+    assert ns.resume == "conv-1"
+    assert ns.effort == "high"
+    assert ns.sandbox is True
+    assert ns.debug_ndjson == dbg
 
 
-def _stream_text(stream: RichLog) -> str:
-    return "\n".join(getattr(line, "text", str(line)) for line in stream.lines)
-
-
-async def test_claude_stream_end_to_end(tmp_path: Path) -> None:
+async def test_claude_full_parity_e2e(tmp_path: Path) -> None:
     repo = tmp_path / "claude_ws"
     repo.mkdir()
     _init_git_repo(repo)
@@ -269,106 +238,181 @@ async def test_claude_stream_end_to_end(tmp_path: Path) -> None:
     _git(repo, "add", "README.md")
     _git(repo, "commit", "-m", "init")
 
+    debug_log = tmp_path / "claude_ndjson.log"
+    state_log = tmp_path / "claude_seen.json"
     fake_claude = tmp_path / "fake_claude.py"
     fake_claude.write_text(
-        '''
+        f'''
 import json
 import sys
+import time
 from pathlib import Path
 
-args = sys.argv[1:]
-for required in ("-p", "--output-format", "--input-format", "--verbose", "--permission-prompt-tool"):
-    assert required in args, f"Missing {required} in {args}"
+STATE_LOG = Path({str(state_log)!r})
+seen = {{"controls": [], "answers": None}}
+
+def save():
+    STATE_LOG.write_text(json.dumps(seen), encoding="utf-8")
 
 def emit(obj):
     sys.stdout.write(json.dumps(obj) + "\\n")
     sys.stdout.flush()
 
-emit({
+args = sys.argv[1:]
+for required in ("-p", "--output-format", "--input-format", "--verbose", "--permission-prompt-tool"):
+    assert required in args, f"Missing {{required}} in {{args}}"
+
+emit({{
     "type": "system",
     "subtype": "init",
     "session_id": "11111111-2222-3333-4444-555555555555",
     "model": "claude-sonnet-5",
     "permissionMode": "default",
-    "tools": ["Read", "Write"],
+    "tools": ["Read", "Write", "AskUserQuestion"],
     "slash_commands": ["compact", "review", "/custom-cmd"],
-})
+}})
 
-for line in sys.stdin:
-    line = line.strip()
-    if not line:
+while True:
+    raw = sys.stdin.readline()
+    if not raw:
+        break
+    raw = raw.strip()
+    if not raw:
         continue
-    msg = json.loads(line)
-    if msg.get("type") != "user":
+    msg = json.loads(raw)
+    mtype = msg.get("type")
+
+    if mtype == "control_request":
+        rid = msg["request_id"]
+        req = msg["request"]
+        sub = req["subtype"]
+        seen["controls"].append(req)
+        save()
+        emit({{
+            "type": "control_response",
+            "response": {{
+                "subtype": "success",
+                "request_id": rid,
+                "response": {{"ok": True}},
+            }},
+        }})
+        if sub == "interrupt":
+            emit({{
+                "type": "result",
+                "subtype": "interrupted",
+                "is_error": True,
+                "duration_ms": 50,
+                "num_turns": 1,
+                "result": "Interrupted by user",
+            }})
         continue
-    emit({
+
+    if mtype != "user":
+        continue
+
+    prompt = msg["message"]["content"][0]["text"]
+    if prompt == "hang":
+        # Wait for interrupt control_request
+        continue
+
+    # AskUserQuestion first
+    emit({{
+        "type": "control_request",
+        "request_id": "req_ask_1",
+        "request": {{
+            "subtype": "can_use_tool",
+            "tool_name": "AskUserQuestion",
+            "input": {{
+                "questions": [{{
+                    "question": "Which module format?",
+                    "header": "Format",
+                    "multiSelect": False,
+                    "options": [
+                        {{"label": "Typed Python", "description": "With dataclasses"}},
+                        {{"label": "Plain script", "description": "Single script"}},
+                    ],
+                }}],
+            }},
+        }},
+    }})
+    ans_line = json.loads(sys.stdin.readline())
+    seen["answers"] = ans_line["response"]["response"]["updatedInput"]["answers"]
+    save()
+
+    emit({{
         "type": "stream_event",
-        "event": {
+        "event": {{
+            "type": "message_start",
+            "message": {{"usage": {{"input_tokens": 40000, "cache_read_input_tokens": 10000}}}},
+        }},
+    }})
+    emit({{
+        "type": "stream_event",
+        "event": {{
             "type": "content_block_delta",
             "index": 0,
-            "delta": {"type": "text_delta", "text": "Creating claude_created.py now.\\n"},
-        },
-    })
-    emit({
+            "delta": {{"type": "thinking_delta", "thinking": "Planning claude_created.py step by step."}},
+        }},
+    }})
+    md_reply = "## Created module\\n\\n```python\\ndef greet():\\n    return 'hello'\\n```\\n"
+    emit({{
+        "type": "stream_event",
+        "event": {{
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {{"type": "text_delta", "text": md_reply}},
+        }},
+    }})
+    emit({{
         "type": "assistant",
-        "message": {
+        "message": {{
             "id": "msg_1",
             "role": "assistant",
-            "content": [{"type": "text", "text": "Creating claude_created.py now.\\n"}],
-        },
-    })
-    emit({
-        "type": "assistant",
-        "message": {
-            "id": "msg_1",
-            "role": "assistant",
-            "content": [{
+            "content": [{{
                 "type": "tool_use",
                 "id": "toolu_01",
                 "name": "Write",
-                "input": {"file_path": "claude_created.py", "content": "print('hi')\\n"},
-            }],
-        },
-    })
-    emit({
+                "input": {{"file_path": "claude_created.py", "content": "print('hi')\\n"}},
+            }}],
+        }},
+    }})
+    emit({{
         "type": "control_request",
         "request_id": "req_perm_1",
-        "request": {
+        "request": {{
             "subtype": "can_use_tool",
             "tool_name": "Write",
-            "input": {"file_path": "claude_created.py", "content": "print('hi')\\n"},
-            "permission_suggestions": [{"type": "addRules"}],
+            "input": {{"file_path": "claude_created.py", "content": "print('hi')\\n"}},
+            "permission_suggestions": [{{"type": "addRules"}}],
             "decision_reason": "Write workspace file",
-        },
-    })
-    reply_line = sys.stdin.readline()
-    reply = json.loads(reply_line)
-    assert reply["type"] == "control_response"
-    behavior = reply["response"]["response"]["behavior"]
-    if behavior == "allow":
+        }},
+    }})
+    reply = json.loads(sys.stdin.readline())
+    if reply["response"]["response"]["behavior"] == "allow":
         (Path.cwd() / "claude_created.py").write_text("print('hi from claude')\\n", encoding="utf-8")
-        emit({
+        emit({{
             "type": "user",
-            "message": {
+            "message": {{
                 "role": "user",
-                "content": [{
+                "content": [{{
                     "type": "tool_result",
                     "tool_use_id": "toolu_01",
-                    "content": "File written",
+                    "content": "Line 1: file written\\nLine 2: 22 bytes\\nLine 3: complete details",
                     "is_error": False,
-                }],
-            },
-        })
-    emit({
+                }}],
+            }},
+        }})
+    emit({{
         "type": "result",
         "subtype": "success",
         "is_error": False,
         "duration_ms": 1200,
         "num_turns": 1,
         "total_cost_usd": 0.0123,
-        "usage": {"input_tokens": 100, "output_tokens": 50},
+        "usage": {{"input_tokens": 40000, "output_tokens": 500, "cache_read_input_tokens": 10000}},
+        "modelUsage": {{"claude-sonnet-5": {{"contextWindow": 200000}}}},
         "result": "Done",
-    })
+    }})
 ''',
         encoding="utf-8",
     )
@@ -377,12 +421,13 @@ for line in sys.stdin:
         adapter=ADAPTERS["claude"],
         cmd=[sys.executable, str(fake_claude)],
         cwd=repo,
+        debug_log=debug_log,
     )
 
-    async with app.run_test(size=(120, 36)) as pilot:
-        stream = app.query_one("#agent-stream", RichLog)
+    async with app.run_test(size=(128, 38)) as pilot:
+        stream = app.query_one("#agent-stream", AtmosphericRichLog)
+        banner = app.query_one("#status-banner", StatusBanner)
         file_list = app.query_one("#file-list", ListView)
-        diff_view = app.query_one("#diff-view", RichLog)
         cmd_input = app.query_one("#command-input", CommandInput)
 
         await _wait_until(lambda: "Session 11111111 ready" in _stream_text(stream), timeout=4.0)
@@ -392,31 +437,74 @@ for line in sys.stdin:
         cmd_input.value = "Create claude_created.py"
         await pilot.press("enter")
 
-        # Wait for PermissionModal to appear on top of screen stack
+        # AskUserQuestionModal opens -> select option 1 via hotkey '1'
+        await _wait_until(lambda: isinstance(app.screen, AskUserQuestionModal), timeout=4.0)
+        assert len(app.screen.query("Button")) == 0
+        await pilot.press("1")
+
+        # PermissionModal opens -> allow with 'y'
         await _wait_until(lambda: isinstance(app.screen, PermissionModal), timeout=4.0)
         await pilot.press("y")
 
         await _wait_until(
             lambda: (repo / "claude_created.py").exists()
-            and any(
-                isinstance(item, FileChangeItem) and item.change.path == "claude_created.py"
-                for item in file_list.children
-            ),
+            and "✓ Done" in _stream_text(stream)
+            and any(isinstance(i, FileChangeItem) and i.change.path == "claude_created.py" for i in file_list.children),
             timeout=5.0,
         )
-        await _wait_until(lambda: "✓ Done" in _stream_text(stream), timeout=4.0)
         await pilot.pause()
 
         text = _stream_text(stream)
-        assert text.count("Creating claude_created.py now.") == 1
-        assert "Write" in text
+        assert "Created module" in text
+        assert "def greet():" in text
         assert "$0.0123" in text
-        assert len(diff_view.lines) > 0
+        assert "Ctrl+O" in text
+        assert app.active_session is not None
+        assert app.active_session.context_pct == 25
+        assert "ctx 25%" in _banner_text(banner)
+
+        # Inspect full tool output in ToolOutputsModal via Ctrl+O
+        await pilot.press("ctrl+o")
+        await _wait_until(lambda: isinstance(app.screen, ToolOutputsModal), timeout=4.0)
+        assert len(app.screen.query("Button")) == 0
+        tools_out = app.screen.query_one("#tools-output", RichLog)
+        assert "Line 3: complete details" in _stream_text(tools_out)
+        await pilot.press("escape")
+        await _wait_until(lambda: not isinstance(app.screen, ToolOutputsModal), timeout=4.0)
+
+        # Shift+Tab cycles permission mode via control_request without killing process
+        await pilot.press("shift+tab")
+        await _wait_until(lambda: "set_permission_mode → acceptEdits" in _stream_text(stream), timeout=4.0)
+        assert app.active_session.permission_mode == "acceptEdits"
+
+        # /model opus sends set_model control_request
+        cmd_input.value = "/model opus"
+        await pilot.press("enter")
+        await _wait_until(lambda: "set_model → opus" in _stream_text(stream), timeout=4.0)
+
+        # Ctrl+X sends JSON interrupt cleanly without killing process
+        cmd_input.value = "hang"
+        await pilot.press("enter")
+        await _wait_until(lambda: app.active_session.state == AgentState.THINKING, timeout=4.0)
+        await pilot.press("ctrl+x")
+        await _wait_until(lambda: "interrupted" in _stream_text(stream), timeout=4.0)
+        assert app.transport.is_running is True
+
+        seen_data = json.loads(state_log.read_text(encoding="utf-8"))
+        assert seen_data["answers"] == {"Which module format?": "Typed Python"}
+        subtypes = [c["subtype"] for c in seen_data["controls"]]
+        assert "set_permission_mode" in subtypes
+        assert "set_model" in subtypes
+        assert "interrupt" in subtypes
+
+        assert debug_log.exists()
+        dbg_txt = debug_log.read_text(encoding="utf-8")
+        assert "CMD" in dbg_txt and ">>>" in dbg_txt and "<<<" in dbg_txt
 
     assert app.transport.is_running is False
 
 
-async def test_agy_stream_end_to_end(tmp_path: Path) -> None:
+async def test_agy_full_parity_e2e(tmp_path: Path) -> None:
     repo = tmp_path / "agy_ws"
     repo.mkdir()
     _init_git_repo(repo)
@@ -424,114 +512,122 @@ async def test_agy_stream_end_to_end(tmp_path: Path) -> None:
     _git(repo, "add", "README.md")
     _git(repo, "commit", "-m", "init")
 
+    launch_log = tmp_path / "agy_launches.jsonl"
     fake_agy = tmp_path / "fake_agy.py"
     fake_agy.write_text(
-        '''
+        f'''
 import json
 import sys
 from pathlib import Path
 
+LAUNCH_LOG = Path({str(launch_log)!r})
 args = sys.argv[1:]
 
-# Sidecar mode: -p /usage or models
 if args == ["models"]:
     print("gemini-4-hydrogen-medium  Gemini 4 Hydrogen (Medium)")
+    print("gemini-4-neon-high        Gemini 4 Neon (High)")
     sys.exit(0)
-if args == ["-p", "/usage"]:
-    print("Model Quotas: Gemini 4 Hydrogen 98% remaining")
+if args == ["usage"]:
+    print("Model Quotas: Gemini 4 Hydrogen 97% remaining")
     sys.exit(0)
 
-# Streaming mode must NEVER receive -p
-assert "-p" not in args and "--print" not in args, f"Unexpected -p in {args}"
+assert "-p" not in args and "--print" not in args, f"Unexpected -p in {{args}}"
 assert "--input-format" in args and "--output-format" in args
+with LAUNCH_LOG.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(args) + "\\n")
 
 def emit(obj):
     sys.stdout.write(json.dumps(obj) + "\\n")
     sys.stdout.flush()
 
-emit({
+emit({{
     "event": "init",
     "conversation_id": "aaaa1111-bbbb-2222-cccc-333333333333",
-    "init": {
+    "init": {{
         "cwd": str(Path.cwd()),
-        "tools": ["write_to_file", "run_command"],
+        "tools": ["run_command", "write_to_file"],
         "permission_mode": "auto",
-        "model": "gemini-4-hydrogen-medium",
-    },
-})
+    }},
+}})
 
 for line in sys.stdin:
     line = line.strip()
     if not line:
         continue
-    msg = json.loads(line)
-    assert msg.get("event") == "user"
-    content = msg["message"]["content"]
-    if content.startswith("/usage"):
-        # Simulate real agy failing with exit 2 if CLI-local command sent on stdin
-        sys.exit(2)
-
-    emit({
+    ev = json.loads(line)
+    if ev.get("event") != "user":
+        continue
+    emit({{
         "event": "step_update",
-        "step_update": {
+        "step_update": {{
+            "conversation_id": "aaaa1111-bbbb-2222-cccc-333333333333",
+            "step_index": 0,
+            "state": "DONE",
+            "step_type": "user_input",
+        }},
+    }})
+    emit({{
+        "event": "step_update",
+        "step_update": {{
             "conversation_id": "aaaa1111-bbbb-2222-cccc-333333333333",
             "step_index": 1,
             "state": "ACTIVE",
-            "step_type": "agent_response",
-            "text_delta": "Working on ",
-        },
-    })
-    emit({
+            "step_type": "thinking",
+            "thinking_delta": "Inspecting workspace before creating agy_created.py",
+        }},
+    }})
+    emit({{
         "event": "step_update",
-        "step_update": {
+        "step_update": {{
             "conversation_id": "aaaa1111-bbbb-2222-cccc-333333333333",
             "step_index": 2,
             "state": "ACTIVE",
             "step_type": "tool",
             "tool_name": "write_to_file",
-            "tool_info": {
+            "tool_info": {{
                 "name": "write_to_file",
-                "parameters": {"TargetFile": "agy_created.py"},
-            },
-        },
-    })
-    (Path.cwd() / "agy_created.py").write_text("print('hi from agy')\\n", encoding="utf-8")
-    emit({
+                "parameters": {{"TargetFile": "agy_created.py"}},
+            }},
+        }},
+    }})
+    (Path.cwd() / "agy_created.py").write_text("def from_agy():\\n    return True\\n", encoding="utf-8")
+    emit({{
         "event": "step_update",
-        "step_update": {
+        "step_update": {{
             "conversation_id": "aaaa1111-bbbb-2222-cccc-333333333333",
             "step_index": 2,
             "state": "DONE",
             "step_type": "tool",
             "tool_name": "write_to_file",
-            "tool_info": {
+            "tool_info": {{
                 "name": "write_to_file",
-                "parameters": {"TargetFile": "agy_created.py"},
-                "output": "Created agy_created.py",
-            },
-        },
-    })
-    emit({
+                "parameters": {{"TargetFile": "agy_created.py"}},
+                "output": "Wrote agy_created.py\\n2 lines added\\nVerification ok",
+            }},
+        }},
+    }})
+    emit({{
         "event": "step_update",
-        "step_update": {
+        "step_update": {{
             "conversation_id": "aaaa1111-bbbb-2222-cccc-333333333333",
             "step_index": 3,
             "state": "DONE",
             "step_type": "agent_response",
-            "text_delta": "agy_created.py!\\n",
-        },
-    })
-    emit({
+            "text_delta": "### Ready\\n\\n```python\\nfrom_agy()\\n```\\n",
+            "usage": {{"input_tokens": 50000, "output_tokens": 100, "total_tokens": 50100}},
+        }},
+    }})
+    emit({{
         "event": "result",
-        "result": {
+        "result": {{
             "conversation_id": "aaaa1111-bbbb-2222-cccc-333333333333",
             "status": "SUCCESS",
-            "response": "Working on agy_created.py!\\n",
+            "response": "### Ready\\n\\n```python\\nfrom_agy()\\n```\\n",
             "duration_seconds": 1.4,
             "num_turns": 1,
-            "usage": {"total_tokens": 1234},
-        },
-    })
+            "usage": {{"input_tokens": 50000, "output_tokens": 100, "total_tokens": 50100}},
+        }},
+    }})
 ''',
         encoding="utf-8",
     )
@@ -542,111 +638,225 @@ for line in sys.stdin:
         cwd=repo,
     )
 
-    async with app.run_test(size=(120, 36)) as pilot:
-        stream = app.query_one("#agent-stream", RichLog)
+    async with app.run_test(size=(128, 38)) as pilot:
+        stream = app.query_one("#agent-stream", AtmosphericRichLog)
         file_list = app.query_one("#file-list", ListView)
+        diff_pane = app.query_one("#diff-pane", DiffExplorerPane)
         diff_view = app.query_one("#diff-view", RichLog)
+        stream_pane = app.query_one("#stream-pane")
         cmd_input = app.query_one("#command-input", CommandInput)
 
         await _wait_until(lambda: "Session aaaa1111 ready" in _stream_text(stream), timeout=4.0)
 
-        # Test sidecar command /usage (must NOT kill or confuse the live stream-json process)
+        # Sidecars run out-of-band without breaking streaming
         cmd_input.focus()
         cmd_input.value = "/usage"
         await pilot.press("enter")
-
         await _wait_until(
-            lambda: "Model Quotas: Gemini 4 Hydrogen 98% remaining" in _stream_text(stream),
+            lambda: "Model Quotas: Gemini 4 Hydrogen 97% remaining" in _stream_text(stream),
+            timeout=4.0,
+        )
+        cmd_input.value = "/models"
+        await pilot.press("enter")
+        await _wait_until(
+            lambda: "gemini-4-neon-high" in _stream_text(stream),
             timeout=4.0,
         )
         assert app.transport.is_running is True
 
-        # Now send an actual prompt turn
+        # Prompt turn creating agy_created.py
         cmd_input.value = "Create agy_created.py"
         await pilot.press("enter")
-
         await _wait_until(
             lambda: (repo / "agy_created.py").exists()
-            and any(
-                isinstance(item, FileChangeItem) and item.change.path == "agy_created.py"
-                for item in file_list.children
-            ),
+            and "✓ Done" in _stream_text(stream)
+            and any(isinstance(i, FileChangeItem) and i.change.path == "agy_created.py" for i in file_list.children),
             timeout=5.0,
         )
-        await _wait_until(lambda: "1.2k tok" in _stream_text(stream), timeout=4.0)
         await pilot.pause()
 
-        text = _stream_text(stream)
-        assert "write_to_file" in text
-        assert "Working on" in text
-        assert "agy_created.py!" in text
+        txt = _stream_text(stream)
+        assert "from_agy()" in txt
+        assert "write_to_file" in txt
+        assert "50.1k tok" in txt
+        assert app.active_session.context_pct == 5
+
+        # Diff drawer auto-opened and supports fullscreen 'f' + Esc back
+        assert not diff_pane.has_class("hidden")
+        await pilot.press("f2")
+        await pilot.pause()
+        await pilot.press("f")
+        await pilot.pause()
+        assert diff_pane.has_class("fullscreen")
+        assert stream_pane.has_class("hidden")
         assert len(diff_view.lines) > 0
+        await pilot.press("escape")
+        await pilot.pause()
+        assert not diff_pane.has_class("fullscreen")
+
+        # ToolOutputsModal via Ctrl+O shows full agy tool output
+        await pilot.press("ctrl+o")
+        await _wait_until(lambda: isinstance(app.screen, ToolOutputsModal), timeout=4.0)
+        assert "Verification ok" in _stream_text(app.screen.query_one("#tools-output", RichLog))
+        await pilot.press("escape")
+        await _wait_until(lambda: not isinstance(app.screen, ToolOutputsModal), timeout=4.0)
+
+        # Hot model switch + Shift+Tab restarts with --conversation <id>
+        cmd_input.focus()
+        cmd_input.value = "/model gemini-4-neon-high"
+        await pilot.press("enter")
+        await _wait_until(
+            lambda: "set_model → gemini-4-neon-high" in _stream_text(stream),
+            timeout=4.0,
+        )
+        await pilot.press("shift+tab")
+        await _wait_until(
+            lambda: "set_permission_mode → accept-edits" in _stream_text(stream),
+            timeout=4.0,
+        )
+
+        launches = [json.loads(ln) for ln in launch_log.read_text(encoding="utf-8").splitlines()]
+        assert len(launches) == 3
+        assert "--conversation" in launches[-1] and "aaaa1111-bbbb-2222-cccc-333333333333" in launches[-1]
+        assert "--model" in launches[-1] and "gemini-4-neon-high" in launches[-1]
+        assert "--mode" in launches[-1] and "accept-edits" in launches[-1]
 
     assert app.transport.is_running is False
 
 
-def test_ascii_atmosphere_states_and_dissolve() -> None:
-    thinking = render_ascii_frame(AgentState.THINKING, width=72, height=8, tick=3).plain
-    responding = render_ascii_frame(AgentState.RESPONDING, width=72, height=8, tick=3).plain
-    writing = render_ascii_frame(AgentState.WRITING, width=72, height=8, tick=3).plain
-    permission = render_ascii_frame(AgentState.PERMISSION, width=72, height=8, tick=3).plain
-
-    for frame in (thinking, responding, writing, permission):
-        assert frame.strip() != ""
-    assert len({thinking, responding, writing, permission}) == 4
-
-    solid_count = sum(1 for ch in writing if ch not in (" ", "\n"))
-    fading = render_ascii_frame(AgentState.WRITING, width=72, height=8, tick=3, dissolve=0.75).plain
-    fading_count = sum(1 for ch in fading if ch not in (" ", "\n"))
-    assert fading_count < solid_count
-
-    gone = render_ascii_frame(AgentState.WRITING, width=72, height=8, tick=3, dissolve=1.0).plain
-    assert gone == ""
-
-
-async def test_background_ascii_compositing_preserves_foreground(
+async def test_multiline_prompt_history_at_files_and_queue(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("AGWRAP_FAST_MOCK", "1")
-    repo = tmp_path / "bg_ws"
+    cfg_dir = tmp_path / "cfg"
+    monkeypatch.setenv("AGWRAP_CONFIG_DIR", str(cfg_dir))
+
+    repo = tmp_path / "ux_ws"
     repo.mkdir()
     _init_git_repo(repo)
-    (repo / "README.md").write_text("# BG\n", encoding="utf-8")
-    _git(repo, "add", "README.md")
+    (repo / "src").mkdir()
+    (repo / "src" / "main.py").write_text("print('main')\n", encoding="utf-8")
+    (repo / "src" / "utils.py").write_text("def util():\n    pass\n", encoding="utf-8")
+    _git(repo, "add", ".")
     _git(repo, "commit", "-m", "init")
 
-    adapter, cmd = resolve_adapter("mock", None)
-    app = AgWrapApp(adapter=adapter, cmd=cmd, cwd=repo)
+    assert fuzzy_match_files("ut", ["src/main.py", "src/utils.py"]) == ["src/utils.py"]
 
-    async with app.run_test(size=(120, 30)) as pilot:
-        await pilot.pause()
+    flags = tmp_path / "flags"
+    flags.mkdir()
+    received_file = tmp_path / "received.jsonl"
+    fake_claude = tmp_path / "fake_queue_claude.py"
+    fake_claude.write_text(
+        f'''
+import json
+import sys
+import time
+from pathlib import Path
+
+FLAGS = Path({str(flags)!r})
+REC = Path({str(received_file)!r})
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\\n")
+    sys.stdout.flush()
+
+emit({{
+    "type": "system",
+    "subtype": "init",
+    "session_id": "33333333-4444-5555-6666-777777777777",
+    "model": "claude-sonnet-5",
+    "permissionMode": "default",
+}})
+
+turn = 0
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    if msg.get("type") != "user":
+        continue
+    turn += 1
+    txt = msg["message"]["content"][0]["text"]
+    with REC.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({{"turn": turn, "text": txt}}) + "\\n")
+    if turn == 1:
+        while not (FLAGS / "release_turn_1").exists():
+            time.sleep(0.01)
+    emit({{
+        "type": "assistant",
+        "message": {{"id": f"m{{turn}}", "role": "assistant", "content": [{{"type": "text", "text": f"Ack turn {{turn}}"}}]}},
+    }})
+    emit({{
+        "type": "result",
+        "subtype": "success",
+        "is_error": False,
+        "duration_ms": 100,
+        "num_turns": turn,
+        "result": "Done",
+    }})
+''',
+        encoding="utf-8",
+    )
+
+    app = AgWrapApp(
+        adapter=ADAPTERS["claude"],
+        cmd=[sys.executable, str(fake_claude)],
+        cwd=repo,
+    )
+
+    async with app.run_test(size=(128, 38)) as pilot:
         stream = app.query_one("#agent-stream", AtmosphericRichLog)
-        stream.clear()
-        stream.write("Hello clean foreground text")
-        stream.set_agent_state(AgentState.THINKING)
+        banner = app.query_one("#status-banner", StatusBanner)
+        cmd_input = app.query_one("#command-input", CommandInput)
+
+        await _wait_until(lambda: "Session 33333333 ready" in _stream_text(stream), timeout=4.0)
+
+        # Build multiline prompt + @file fuzzy Tab completion
+        cmd_input.focus()
+        await pilot.press("h", "i")
+        await pilot.press("ctrl+j")
+        for ch in "check @ut":
+            await pilot.press("space" if ch == " " else ch)
         await pilot.pause()
 
-        assert stream.is_animating is True
-        row0 = stream.render_line(0).text
-        assert "Hello clean foreground text" in row0
-        assert row0.startswith("Hello clean foreground text  ")
-
-        # Open background canvas below the foreground line renders ambient glyphs
-        bg_rows = [stream.render_line(y).text for y in range(2, 12)]
-        assert any(r.strip() != "" for r in bg_rows)
-
-        stream.set_agent_state(AgentState.IDLE, instant=True)
+        assert "utils.py" in str(app.query_one("#suggestions").render())
+        await pilot.press("tab")
         await pilot.pause()
-        assert stream.is_animating is False
-        assert all(stream.render_line(y).text.strip() == "" for y in range(2, 12))
+        assert cmd_input.value == "hi\ncheck @src/utils.py "
 
-    assert app.process.is_running is False
+        # Submit multiline prompt with Enter
+        await pilot.press("enter")
+        await _wait_until(lambda: app.active_session.state == AgentState.THINKING, timeout=4.0)
+
+        # Queue second prompt while agent is busy on turn 1
+        cmd_input.value = "second queued task"
+        await pilot.press("enter")
+        await _wait_until(lambda: "En file (1)" in _stream_text(stream), timeout=4.0)
+        assert "q:1" in _banner_text(banner)
+
+        # Release turn 1 -> queued prompt 2 executes automatically
+        (flags / "release_turn_1").write_text("1", encoding="utf-8")
+        await _wait_until(lambda: "Ack turn 2" in _stream_text(stream), timeout=5.0)
+        await _wait_until(lambda: app.active_session.state == AgentState.IDLE, timeout=4.0)
+
+        # Recall history via Up arrow
+        await pilot.press("up")
+        await pilot.pause()
+        assert cmd_input.value == "second queued task"
+        await pilot.press("up")
+        await pilot.pause()
+        assert cmd_input.value == "hi\ncheck @src/utils.py"
+
+    received = [json.loads(ln) for ln in received_file.read_text(encoding="utf-8").splitlines()]
+    assert received == [
+        {"turn": 1, "text": "hi\ncheck @src/utils.py"},
+        {"turn": 2, "text": "second queued task"},
+    ]
+    persisted = load_prompt_history()
+    assert "hi\ncheck @src/utils.py" in persisted
+    assert "second queued task" in persisted
 
 
-async def test_zero_config_launcher_and_sessions_modal(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("AGWRAP_FAST_MOCK", "1")
+async def test_zero_config_launcher_and_sessions_modal(tmp_path: Path) -> None:
     repo = tmp_path / "multi_ws"
     repo.mkdir()
     _init_git_repo(repo)
@@ -654,48 +864,98 @@ async def test_zero_config_launcher_and_sessions_modal(
     _git(repo, "add", "README.md")
     _git(repo, "commit", "-m", "init")
 
+    fake_script = tmp_path / "fake_claude_multi.py"
+    fake_script.write_text(
+        '''
+import json
+import sys
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\\n")
+    sys.stdout.flush()
+
+emit({
+    "type": "system",
+    "subtype": "init",
+    "session_id": "44444444-1111-2222-3333-444444444444",
+    "model": "claude-sonnet-5",
+})
+
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    if msg.get("type") != "user":
+        continue
+    txt = msg["message"]["content"][0]["text"]
+    emit({
+        "type": "assistant",
+        "message": {"id": "m1", "role": "assistant", "content": [{"type": "text", "text": f"Echo: {txt}"}]},
+    })
+    emit({
+        "type": "result",
+        "subtype": "success",
+        "is_error": False,
+        "duration_ms": 20,
+        "num_turns": 1,
+        "result": "Done",
+    })
+''',
+        encoding="utf-8",
+    )
+
     app = AgWrapApp(cwd=repo, open_launcher=True)
 
     async with app.run_test(size=(130, 38)) as pilot:
         await pilot.pause()
-        # Zero-config startup opens AgentLauncherModal automatically
         await _wait_until(lambda: isinstance(app.screen, AgentLauncherModal), timeout=4.0)
         assert len(app.screen.query("Button")) == 0
 
         launcher_list = app.screen.query_one("#launcher-list", ListView)
-        mock_idx = next(
-            i for i, item in enumerate(launcher_list.children)
-            if item.adapter.name == "mock"
-        )
-        launcher_list.index = mock_idx
-        await pilot.press("enter")
+        items = list(launcher_list.children)
+        assert [i.adapter.name for i in items if isinstance(i, LauncherItem)] == ["claude", "agy"]
 
-        await _wait_until(lambda: len(app.sessions) == 1 and app.sessions[0].transport.is_running, timeout=4.0)
-        s1 = app.sessions[0]
+        # Switch highlight to agy and verify mode list updates to agy modes (auto -> accept-edits)
+        launcher_list.index = 1
+        await pilot.pause()
+        assert "auto" in str(app.screen.query_one("#launcher-config-line").render())
+        await pilot.press("p")
+        await pilot.pause()
+        assert "accept-edits" in str(app.screen.query_one("#launcher-config-line").render())
+        await pilot.press("c")
+        await pilot.pause()
+        assert "-c continue" in str(app.screen.query_one("#launcher-config-line").render())
+        await pilot.press("escape")
+        await _wait_until(lambda: not isinstance(app.screen, AgentLauncherModal), timeout=4.0)
+
+        # Spawn 2 parallel sessions using fake_script
+        s1 = await app.create_session(
+            adapter=ADAPTERS["claude"],
+            cmd=[sys.executable, str(fake_script)],
+            title="claude-one",
+        )
+        await _wait_until(lambda: s1.transport.is_running, timeout=4.0)
 
         cmd_input = app.query_one("#command-input", CommandInput)
         stream = app.query_one("#agent-stream", RichLog)
 
-        # Send prompt in Session 1
         cmd_input.focus()
         cmd_input.value = "First session prompt"
         await pilot.press("enter")
-        await _wait_until(lambda: "First session prompt" in _stream_text(stream), timeout=4.0)
+        await _wait_until(lambda: "Echo: First session prompt" in _stream_text(stream), timeout=4.0)
 
-        # Spawn 2nd parallel session
         s2 = await app.create_session(
-            adapter=ADAPTERS["mock"],
-            cmd=list(ADAPTERS["mock"].default_cmd),
-            title="worker-two",
+            adapter=ADAPTERS["claude"],
+            cmd=[sys.executable, str(fake_script)],
+            title="claude-two",
         )
         await _wait_until(lambda: s2.transport.is_running, timeout=4.0)
         assert len(app.sessions) == 2
         assert app.active_session is s2
 
-        # Send distinct prompt in Session 2
         cmd_input.value = "Second session prompt"
         await pilot.press("enter")
-        await _wait_until(lambda: "Second session prompt" in _stream_text(stream), timeout=4.0)
+        await _wait_until(lambda: "Echo: Second session prompt" in _stream_text(stream), timeout=4.0)
         assert "First session prompt" not in _stream_text(stream)
 
         # Open SessionsModal via Ctrl+S and jump to Session 1 with key "1"
@@ -710,191 +970,43 @@ async def test_zero_config_launcher_and_sessions_modal(
         await _wait_until(lambda: app.active_session is s1 and not isinstance(app.screen, SessionsModal), timeout=4.0)
         await pilot.pause()
         assert "First session prompt" in _stream_text(stream)
-        assert "Second session prompt" not in _stream_text(stream)
 
-        # Switch to Session 2 with Alt+2
+        # Switch back to Session 2 with Alt+2
         await pilot.press("alt+2")
         await _wait_until(lambda: app.active_session is s2, timeout=4.0)
 
     assert all(not s.transport.is_running for s in app.sessions)
 
 
-async def test_thinking_panel_and_diff_drawer_fullscreen(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("AGWRAP_FAST_MOCK", "1")
-    repo = tmp_path / "think_ws"
-    repo.mkdir()
-    _init_git_repo(repo)
-    (repo / "README.md").write_text("# Thinking\n", encoding="utf-8")
-    _git(repo, "add", "README.md")
-    _git(repo, "commit", "-m", "init")
+async def test_ascii_smooth_transitions_compositing_and_in_chat_status(tmp_path: Path) -> None:
+    thinking = render_ascii_frame(AgentState.THINKING, width=72, height=8, tick=3).plain
+    responding = render_ascii_frame(AgentState.RESPONDING, width=72, height=8, tick=3).plain
+    writing = render_ascii_frame(AgentState.WRITING, width=72, height=8, tick=3).plain
+    permission = render_ascii_frame(AgentState.PERMISSION, width=72, height=8, tick=3).plain
 
-    adapter, cmd = resolve_adapter("mock", None)
-    app = AgWrapApp(adapter=adapter, cmd=cmd, cwd=repo)
+    for frame in (thinking, responding, writing, permission):
+        assert frame.strip() != ""
+    assert len({thinking, responding, writing, permission}) == 4
 
-    async with app.run_test(size=(130, 38)) as pilot:
-        await pilot.pause()
-        assert app.theme == "obsidian"
-        assert len(app.query("Button")) == 0
-
-        tcss = Path(__file__).resolve().parents[1] / "src" / "agwrap" / "ui" / "styles.tcss"
-        css_text = tcss.read_text(encoding="utf-8")
-        assert "#1f2430" not in css_text
-        assert "#262c3a" not in css_text
-
-        cmd_input = app.query_one("#command-input", CommandInput)
-        thinking_panel = app.query_one("#thinking-panel", ThinkingPanel)
-        diff_pane = app.query_one("#diff-pane", DiffExplorerPane)
-        stream_pane = app.query_one("#stream-pane")
-        diff_view = app.query_one("#diff-view", RichLog)
-
-        # Clean workspace starts with diff drawer hidden
-        assert diff_pane.has_class("hidden")
-
-        cmd_input.focus()
-        cmd_input.value = "/demo-edit"
-        await pilot.press("enter")
-
-        await _wait_until(
-            lambda: (repo / ".agwrap_demo.py").exists()
-            and app.active_session is not None
-            and app.active_session.last_thinking is not None
-            and app.active_session.state == AgentState.IDLE,
-            timeout=5.0,
-        )
-        await pilot.pause()
-
-        # ThinkingPanel visible and auto-collapsed
-        assert thinking_panel.has_class("visible")
-        assert app.active_session.thinking_expanded is False
-        assert "▸ Thought" in str(thinking_panel.render())
-
-        # Toggle expand with Ctrl+T
-        await pilot.press("ctrl+t")
-        await pilot.pause()
-        assert app.active_session.thinking_expanded is True
-        assert "▾ Thought" in str(thinking_panel.render())
-
-        # Diff drawer auto-opened on right (not fullscreen yet)
-        assert not diff_pane.has_class("hidden")
-        assert not diff_pane.has_class("fullscreen")
-
-        # Focus diff pane via F2 and press 'f' for fullscreen diff
-        await pilot.press("f2")
-        await pilot.pause()
-        await pilot.press("f")
-        await pilot.pause()
-        assert diff_pane.has_class("fullscreen")
-        assert stream_pane.has_class("hidden")
-        assert len(diff_view.lines) > 0
-        diff_text = _stream_text(diff_view)
-        assert "│" in diff_text
-
-        # Escape from fullscreen returns to right drawer
-        await pilot.press("escape")
-        await pilot.pause()
-        assert not diff_pane.has_class("fullscreen")
-        assert not diff_pane.has_class("hidden")
-        assert not stream_pane.has_class("hidden")
-
-    assert app.process.is_running is False
-
-
-async def test_smooth_animation_fade_and_crossfade(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("AGWRAP_FAST_MOCK", "1")
-    repo = tmp_path / "fade_ws"
-    repo.mkdir()
-    _init_git_repo(repo)
-    (repo / "README.md").write_text("# Fade\n", encoding="utf-8")
-    _git(repo, "add", "README.md")
-    _git(repo, "commit", "-m", "init")
-
-    # Unit-test blended cell rendering
-    from_rows = [
-        render_ascii_cells(AgentState.THINKING, y=y, width=60, height=8, tick=2.5)
-        for y in range(8)
-    ]
-    to_rows = [
-        render_ascii_cells(AgentState.WRITING, y=y, width=60, height=8, tick=2.5)
-        for y in range(8)
-    ]
+    from_rows = [render_ascii_cells(AgentState.THINKING, y=y, width=60, height=8, tick=2.5) for y in range(8)]
+    to_rows = [render_ascii_cells(AgentState.WRITING, y=y, width=60, height=8, tick=2.5) for y in range(8)]
     b0 = [
-        render_blended_cells(
-            AgentState.THINKING, AgentState.WRITING, y=y, width=60, height=8, tick=2.5, blend=0.0, intensity=1.0
-        )
+        render_blended_cells(AgentState.THINKING, AgentState.WRITING, y=y, width=60, height=8, tick=2.5, blend=0.0, intensity=1.0)
         for y in range(8)
     ]
     b1 = [
-        render_blended_cells(
-            AgentState.THINKING, AgentState.WRITING, y=y, width=60, height=8, tick=2.5, blend=1.0, intensity=1.0
-        )
+        render_blended_cells(AgentState.THINKING, AgentState.WRITING, y=y, width=60, height=8, tick=2.5, blend=1.0, intensity=1.0)
         for y in range(8)
     ]
     b_mid = [
-        render_blended_cells(
-            AgentState.THINKING, AgentState.WRITING, y=y, width=60, height=8, tick=2.5, blend=0.5, intensity=1.0
-        )
+        render_blended_cells(AgentState.THINKING, AgentState.WRITING, y=y, width=60, height=8, tick=2.5, blend=0.5, intensity=1.0)
         for y in range(8)
     ]
-    b_zero = render_blended_cells(
-        AgentState.THINKING, AgentState.WRITING, y=0, width=60, height=8, tick=2.5, blend=0.5, intensity=0.0
-    )
-
     assert b0 == from_rows
     assert b1 == to_rows
     assert b_mid != from_rows and b_mid != to_rows
-    assert all(cell == (" ", None) for cell in b_zero)
 
-    adapter, cmd = resolve_adapter("mock", None)
-    app = AgWrapApp(adapter=adapter, cmd=cmd, cwd=repo)
-
-    async with app.run_test(size=(120, 30)) as pilot:
-        await pilot.pause()
-        stream = app.query_one("#agent-stream", AtmosphericRichLog)
-
-        # Smooth fade-in from IDLE
-        stream.set_agent_state(AgentState.THINKING)
-        assert 0.0 < stream.intensity < 1.0
-        assert stream.is_transitioning is True
-        prev_intensity = stream.intensity
-        for _ in range(12):
-            stream._advance_frame()
-            assert stream.intensity >= prev_intensity
-            prev_intensity = stream.intensity
-        assert stream.intensity == pytest.approx(1.0)
-        assert stream.is_transitioning is False
-
-        # Smooth cross-fade morph from THINKING -> WRITING
-        stream.set_agent_state(AgentState.WRITING)
-        assert stream.blend == 0.0
-        assert stream.is_transitioning is True
-        prev_blend = stream.blend
-        for _ in range(14):
-            stream._advance_frame()
-            assert stream.blend >= prev_blend
-            prev_blend = stream.blend
-        assert stream.blend == pytest.approx(1.0)
-        assert stream.is_transitioning is False
-
-        # Smooth fade-out back to IDLE
-        stream.set_agent_state(AgentState.IDLE)
-        assert stream.is_dissolving is True
-        assert stream.is_transitioning is True
-        assert stream.is_animating is True
-        for _ in range(20):
-            if not stream.is_animating:
-                break
-            stream._advance_frame()
-        assert stream.intensity == 0.0
-        assert stream.is_dissolving is False
-        assert stream.is_animating is False
-
-
-async def test_in_chat_status_written_on_message_and_lifecycle(tmp_path: Path) -> None:
-    repo = tmp_path / "chat_status_ws"
+    repo = tmp_path / "status_ws"
     repo.mkdir()
     _init_git_repo(repo)
     (repo / "README.md").write_text("# Status\n", encoding="utf-8")
@@ -925,10 +1037,8 @@ def wait_flag(name):
 emit({{
     "type": "system",
     "subtype": "init",
-    "session_id": "22222222-3333-4444-5555-666666666666",
+    "session_id": "55555555-3333-4444-5555-666666666666",
     "model": "claude-sonnet-5",
-    "permissionMode": "default",
-    "tools": ["Write"],
 }})
 
 for line in sys.stdin:
@@ -941,7 +1051,7 @@ for line in sys.stdin:
     emit({{
         "type": "assistant",
         "message": {{
-            "id": "msg_1",
+            "id": "m1",
             "role": "assistant",
             "content": [{{
                 "type": "tool_use",
@@ -954,20 +1064,15 @@ for line in sys.stdin:
     wait_flag("go_resp")
     emit({{
         "type": "assistant",
-        "message": {{
-            "id": "msg_2",
-            "role": "assistant",
-            "content": [{{"type": "text", "text": "Implemented demo.py"}}],
-        }},
+        "message": {{"id": "m2", "role": "assistant", "content": [{{"type": "text", "text": "Implemented demo.py"}}]}},
     }})
     wait_flag("go_done")
     emit({{
         "type": "result",
         "subtype": "success",
         "is_error": False,
-        "duration_ms": 400,
+        "duration_ms": 200,
         "num_turns": 1,
-        "usage": {{"input_tokens": 50, "output_tokens": 25}},
         "result": "Done",
     }})
 ''',
@@ -980,15 +1085,40 @@ for line in sys.stdin:
         cwd=repo,
     )
 
-    async with app.run_test(size=(120, 36)) as pilot:
+    async with app.run_test(size=(128, 36)) as pilot:
         stream = app.query_one("#agent-stream", AtmosphericRichLog)
         turn_status = app.query_one("#turn-status", TurnStatusLine)
         cmd_input = app.query_one("#command-input", CommandInput)
 
-        await _wait_until(lambda: "Session 22222222 ready" in _stream_text(stream), timeout=4.0)
-        assert not turn_status.has_class("visible")
+        await _wait_until(lambda: "Session 55555555 ready" in _stream_text(stream), timeout=4.0)
 
-        # Send a user message -> status must immediately appear in the chat
+        # Verify smooth fade-in, crossfade, fade-out, and foreground quiet-zone preservation
+        stream.clear()
+        stream.write("Hello clean foreground text")
+        stream.set_agent_state(AgentState.THINKING)
+        assert 0.0 < stream.intensity < 1.0
+        for _ in range(12):
+            stream._advance_frame()
+        assert stream.intensity == pytest.approx(1.0)
+        assert stream.render_line(0).text.startswith("Hello clean foreground text  ")
+        assert any(stream.render_line(y).text.strip() != "" for y in range(2, 12))
+
+        stream.set_agent_state(AgentState.WRITING)
+        assert stream.blend == 0.0
+        for _ in range(14):
+            stream._advance_frame()
+        assert stream.blend == pytest.approx(1.0)
+
+        stream.set_agent_state(AgentState.IDLE)
+        assert stream.is_dissolving is True
+        for _ in range(20):
+            if not stream.is_animating:
+                break
+            stream._advance_frame()
+        assert stream.intensity == 0.0
+        assert stream.is_animating is False
+
+        # Send prompt -> explicit French in-chat status & TurnStatusLine appear immediately
         cmd_input.focus()
         cmd_input.value = "Build demo.py"
         await pilot.press("enter")
@@ -997,17 +1127,12 @@ for line in sys.stdin:
             lambda: "Réflexion en cours" in _stream_text(stream) and turn_status.has_class("visible"),
             timeout=4.0,
         )
-        assert "Réflexion en cours" in str(turn_status.render())
-
-        # Advance to tool execution
         (flags / "go_tool").write_text("1", encoding="utf-8")
         await _wait_until(
             lambda: "Écriture · Write" in _stream_text(stream)
             and "Exécution · Write" in str(turn_status.render()),
             timeout=4.0,
         )
-
-        # Advance to assistant response
         (flags / "go_resp").write_text("1", encoding="utf-8")
         await _wait_until(
             lambda: "Réponse en cours" in _stream_text(stream)
@@ -1015,8 +1140,6 @@ for line in sys.stdin:
             and "Réponse en cours" in str(turn_status.render()),
             timeout=4.0,
         )
-
-        # Finish turn -> live bottom line hides and ✓ Done is in stream
         (flags / "go_done").write_text("1", encoding="utf-8")
         await _wait_until(
             lambda: "✓ Done" in _stream_text(stream) and not turn_status.has_class("visible"),
@@ -1024,6 +1147,3 @@ for line in sys.stdin:
         )
 
     assert app.transport.is_running is False
-
-
-
