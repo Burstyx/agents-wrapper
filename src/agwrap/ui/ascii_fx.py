@@ -21,7 +21,9 @@ _DISSOLVE_DOWNGRADE = {
     "▒": "░",
     "░": "·",
     "═": "─",
-    "─": "~",
+    "─": "╶",
+    "╶": "·",
+    "╴": "·",
     "≈": "~",
     "∼": "·",
     "~": "·",
@@ -34,6 +36,13 @@ _DISSOLVE_DOWNGRADE = {
     "◇": "·",
     "│": "┆",
     "┆": "·",
+    "┼": "╵",
+    "╵": "·",
+    "╷": "·",
+    "›": "·",
+    "»": "›",
+    "∙": "·",
+    "⋅": "·",
     "▌": "▎",
     "▎": "·",
     "⟨": "·",
@@ -49,13 +58,17 @@ _ST_THINK_3 = Style(color="#71717a")
 
 _ST_RESP_0 = Style(color="#52525b", dim=True)
 _ST_RESP_1 = Style(color="#71717a", dim=True)
-_ST_RESP_2 = Style(color="#52525b")
-_ST_RESP_3 = Style(color="#71717a")
+_ST_RESP_2 = Style(color="#71717a")
+_ST_RESP_3 = Style(color="#a1a1aa", dim=True)
 
 _ST_WRITE_DIM = Style(color="#52525b", dim=True)
-_ST_WRITE_MID = Style(color="#71717a", dim=True)
+_ST_WRITE_MID = Style(color="#2c6646", dim=True)
 _ST_WRITE_BEAM = Style(color="#4ade80", dim=True)
-_ST_WRITE_HALO = Style(color="#2c6646", dim=True)
+_ST_WRITE_HALO = Style(color="#4ade80")
+
+_ST_EXEC_0 = Style(color="#52525b", dim=True)
+_ST_EXEC_1 = Style(color="#71717a", dim=True)
+_ST_EXEC_2 = Style(color="#a1a1aa", dim=True)
 
 _ST_PERM_0 = Style(color="#52525b", dim=True)
 _ST_PERM_1 = Style(color="#664c1d")
@@ -172,25 +185,27 @@ def render_ascii_cells(
         return row
 
     if state == AgentState.RESPONDING:
-        # Gentle flowing horizontal silk ribbons
-        amp1 = max(1.2, h * 0.22)
-        amp2 = max(1.0, h * 0.18)
-        band1_y = h * 0.42
-        band2_y = h * 0.68
+        # Sleek sparse horizontal micro-streams (hairlines & luminous dots)
+        is_lane = (y % 3) == 1
+        lane_speed = 1.65 + (y % 2) * 0.55
+        lane_offset = y * 7.3
         for x in range(w):
             nx = (x - mid_x) / max(1.0, mid_x)
             dist = math.hypot(nx, ny * 1.35)
-            r1 = math.sin(x * 0.13 - tick * 0.34) * amp1 + band1_y
-            r2 = math.cos(x * 0.09 - tick * 0.22 + 1.4) * amp2 + band2_y
-            d1 = abs(y - r1)
-            d2 = abs(y - r2)
-            if d1 < 0.42:
-                ch, st = "≈", _ST_RESP_3
-            elif d1 < 0.90:
-                ch, st = "∼", _ST_RESP_2
-            elif d2 < 0.55:
-                ch, st = "~", _ST_RESP_1
-            elif ((x + itick) % 9 == 0) and abs(y - mid_y) <= h * 0.35:
+            if is_lane:
+                phase = math.sin(x * 0.14 - tick * 0.28 + lane_offset)
+                drift = (x - tick * lane_speed + lane_offset) % 18.0
+                if phase > 0.72 and drift < 2.2:
+                    ch, st = "─", _ST_RESP_3
+                elif phase > 0.42 and drift < 4.5:
+                    ch, st = "╶" if drift < 2.0 else "╴", _ST_RESP_2
+                elif phase > 0.15 and ((x + y) % 2 == 0):
+                    ch, st = "∙", _ST_RESP_1
+                elif (x + y * 5) % 17 == 0:
+                    ch, st = "·", _ST_RESP_0
+                else:
+                    ch, st = " ", None
+            elif ((x + itick // 2) % 19 == 0) and ((x + y) % 3 == 0):
                 ch, st = "·", _ST_RESP_0
             else:
                 ch, st = " ", None
@@ -198,22 +213,40 @@ def render_ascii_cells(
         return row
 
     if state == AgentState.WRITING:
-        # Subtle sweeping scanner beam across faint code glyphs
-        beam_x = (tick * 2.6) % w
-        glyphs = "░▒·▪░▒·▪"
+        # Precision architectural drafting lattice (zero heavy blocks)
+        diag = tick * 1.9
         for x in range(w):
             nx = (x - mid_x) / max(1.0, mid_x)
             dist = math.hypot(nx, ny * 1.35)
-            dx = min(abs(x - beam_x), w - abs(x - beam_x))
-            if dx <= 1.2 and (x + y) % 2 == 0:
-                ch, st = "▒", _ST_WRITE_BEAM
-            elif dx <= 3.2:
-                ch, st = "░", _ST_WRITE_HALO
-            elif dx <= 8.0 and ((x + y) % 2 == 0):
-                seed = (x * 13 + y * 29 + (itick // 2) * 7) % len(glyphs)
-                ch, st = glyphs[seed], _ST_WRITE_MID
-            elif (x + y * 3 + itick) % 13 == 0:
+            shimmer = math.sin((x * 0.19 + y * 0.45) - diag * 0.22)
+            node = (x % 6 == 0) and (y % 3 == 1)
+            if node and shimmer > 0.78:
+                ch, st = "✦", _ST_WRITE_HALO
+            elif node and shimmer > 0.30:
+                ch, st = "┼", _ST_WRITE_BEAM
+            elif shimmer > 0.84 and ((x + y) % 2 == 0):
+                ch, st = "╵" if (x % 2 == 0) else "╷", _ST_WRITE_MID
+            elif ((x % 3 == 0) and (y % 2 == 0)) and shimmer > 0.48:
                 ch, st = "·", _ST_WRITE_DIM
+            else:
+                ch, st = " ", None
+            row.append(_dissolve_cell(ch, st, x, y, itick, dist, dissolve))
+        return row
+
+    if state == AgentState.EXECUTING:
+        # Kinetic sparse command chevrons drifting diagonally
+        flow = tick * 2.1
+        for x in range(w):
+            nx = (x - mid_x) / max(1.0, mid_x)
+            dist = math.hypot(nx, ny * 1.35)
+            lane = (x - y * 3 - flow) % 20.0
+            pulse = math.cos(x * 0.12 - tick * 0.24 + y * 0.5)
+            if (y % 2 == 0) and lane < 1.3 and pulse > 0.35:
+                ch, st = "»" if pulse > 0.75 else "›", _ST_EXEC_2
+            elif (y % 2 == 0) and lane < 3.5 and pulse > 0.05:
+                ch, st = "›", _ST_EXEC_1
+            elif ((x + y * 4) % 14 == 0) and pulse > 0.15:
+                ch, st = "⋅", _ST_EXEC_0
             else:
                 ch, st = " ", None
             row.append(_dissolve_cell(ch, st, x, y, itick, dist, dissolve))

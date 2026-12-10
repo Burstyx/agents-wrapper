@@ -32,6 +32,7 @@ from agwrap.events import (
     ToolCallEvent,
     ToolResultEvent,
     TurnResultEvent,
+    UsageReportEvent,
 )
 
 _ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
@@ -43,11 +44,9 @@ EDIT_TOOL_NAMES = {
     "write",
     "multiedit",
     "notebookedit",
-    "bash",
     "write_to_file",
     "replace_file_content",
     "multi_replace_file_content",
-    "run_command",
 }
 
 AGY_SIDECAR_COMMANDS = {
@@ -1117,12 +1116,16 @@ class AgyStreamTransport(NDJSONTransport):
         head = stripped.split(maxsplit=1)[0].lower() if stripped else ""
 
         if head in AGY_SIDECAR_COMMANDS:
+            if head in ("/usage", "/quota"):
+                task = asyncio.create_task(self._run_usage_sidecar(label=head))
+                self._sidecar_tasks.add(task)
+                task.add_done_callback(self._sidecar_tasks.discard)
+                return
+
             if head == "/models":
                 sidecar_args = [*self._base_cmd, "models"]
             elif head == "/agents":
                 sidecar_args = [*self._base_cmd, "agents"]
-            elif head in ("/usage", "/quota"):
-                sidecar_args = [*self._base_cmd, "usage"]
             elif head == "/changelog":
                 sidecar_args = [*self._base_cmd, "changelog"]
             elif head == "/conversations":
@@ -1144,6 +1147,64 @@ class AgyStreamTransport(NDJSONTransport):
                 "message": {"content": text},
             }
         )
+
+    async def _run_usage_sidecar(self, label: str) -> None:
+        async def _exec(argv: list[str]) -> tuple[int | None, str, str]:
+            self._log_debug("SIDECAR", json.dumps(argv))
+            proc = await asyncio.create_subprocess_exec(
+                *argv,
+                cwd=self.cwd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=self._build_env(),
+            )
+            stdout_b, stderr_b = await proc.communicate()
+            out_txt = _strip_all_ansi(stdout_b.decode("utf-8", errors="replace")).strip()
+            err_txt = _strip_all_ansi(stderr_b.decode("utf-8", errors="replace")).strip()
+            return proc.returncode, out_txt, err_txt
+
+        try:
+            rc, out_txt, err_txt = await _exec([*self._base_cmd, "usage", "--json"])
+            if rc == 0 and out_txt:
+                try:
+                    parsed = json.loads(out_txt)
+                    self._on_event(
+                        UsageReportEvent(
+                            title="Antigravity Quotas",
+                            data=parsed,
+                            raw_text=out_txt,
+                        )
+                    )
+                    return
+                except json.JSONDecodeError:
+                    pass
+
+            rc2, out_txt2, err_txt2 = await _exec([*self._base_cmd, "usage"])
+            if out_txt2:
+                try:
+                    parsed2 = json.loads(out_txt2)
+                    self._on_event(
+                        UsageReportEvent(
+                            title="Antigravity Quotas",
+                            data=parsed2,
+                            raw_text=out_txt2,
+                        )
+                    )
+                except json.JSONDecodeError:
+                    self._on_event(
+                        UsageReportEvent(
+                            title="Antigravity Quotas",
+                            raw_text=out_txt2,
+                        )
+                    )
+                return
+
+            err = err_txt2 or err_txt or f"{label} completed (exit {rc2})."
+            self._on_event(NoticeEvent(err, is_error=(rc2 != 0)))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._on_event(NoticeEvent(f"Sidecar {label} failed: {exc}", is_error=True))
 
     async def _run_sidecar(self, argv: list[str], label: str) -> None:
         self._log_debug("SIDECAR", json.dumps(argv))

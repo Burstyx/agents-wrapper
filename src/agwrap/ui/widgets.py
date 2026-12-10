@@ -69,7 +69,9 @@ class StatusBanner(Static):
         elif agent_state == AgentState.RESPONDING:
             left.append("≈ streaming", style="bold #f4f4f5")
         elif agent_state == AgentState.WRITING:
-            left.append("⚙ writing", style="bold #4ade80")
+            left.append("✎ writing", style="bold #4ade80")
+        elif agent_state == AgentState.EXECUTING:
+            left.append("› running", style="bold #e4e4e7")
         elif agent_state == AgentState.PERMISSION:
             left.append("⏳ approval", style="bold #fbbf24")
         elif agent_state == AgentState.EXITED:
@@ -181,7 +183,11 @@ class SessionModalItem(ListItem):
         elif st == AgentState.WRITING:
             glyph = _SPINNER_FRAMES[anim_tick % len(_SPINNER_FRAMES)]
             detail = session.state_detail or "writing"
-            txt.append(f"{glyph} {detail}", style="#4ade80")
+            txt.append(f"{glyph} writing · {detail}", style="#4ade80")
+        elif st == AgentState.EXECUTING:
+            glyph = _SPINNER_FRAMES[anim_tick % len(_SPINNER_FRAMES)]
+            detail = session.state_detail or "running"
+            txt.append(f"{glyph} {detail}", style="#e4e4e7")
         elif st == AgentState.PERMISSION:
             glyph = "⏳" if anim_tick % 2 == 0 else "◈"
             txt.append(f"{glyph} approval needed ({session.state_detail})", style="bold #fbbf24")
@@ -415,7 +421,11 @@ class TurnStatusLine(Static):
         elif st == AgentState.WRITING:
             glyph = _SPINNER_FRAMES[self._tick % len(_SPINNER_FRAMES)]
             txt.append(f"  {glyph} ", style="bold #4ade80")
-            txt.append(f"Exécution · {detail or 'outil'}…", style="#e4e4e7")
+            txt.append(f"Écriture · {detail or 'fichier'}…", style="#e4e4e7")
+        elif st == AgentState.EXECUTING:
+            glyph = _SPINNER_FRAMES[self._tick % len(_SPINNER_FRAMES)]
+            txt.append(f"  {glyph} ", style="bold #e4e4e7")
+            txt.append(f"Commande · {detail or 'outil'}…", style="#e4e4e7")
         elif st == AgentState.RESPONDING:
             glyph = _WAVE_FRAMES[self._tick % len(_WAVE_FRAMES)]
             txt.append(f"  {glyph} ", style="bold #e4e4e7")

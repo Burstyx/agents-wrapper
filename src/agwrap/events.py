@@ -122,6 +122,14 @@ class NoticeEvent:
     is_error: bool = False
 
 
+@dataclass(frozen=True)
+class UsageReportEvent:
+    title: str = "Quotas & Usage"
+    raw_text: str = ""
+    data: Any = None
+    is_error: bool = False
+
+
 AgentEvent = (
     SessionInitEvent
     | TextDeltaEvent
@@ -136,5 +144,6 @@ AgentEvent = (
     | AskUserQuestionEvent
     | ContextUsageEvent
     | ControlAckEvent
+    | UsageReportEvent
     | NoticeEvent
 )

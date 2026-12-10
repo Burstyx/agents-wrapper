@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+from rich.console import Console
 from textual.widgets import Input, ListView, RichLog
 
 from agwrap.adapters import ADAPTERS, detect_installed_adapters, resolve_adapter
@@ -30,6 +32,7 @@ from agwrap.ui.ascii_fx import (
     render_ascii_frame,
     render_blended_cells,
 )
+from agwrap.ui.usage_fx import render_usage_card
 from agwrap.ui.widgets import (
     AgentLauncherModal,
     AskUserQuestionModal,
@@ -527,6 +530,14 @@ if args == ["models"]:
     print("gemini-4-hydrogen-medium  Gemini 4 Hydrogen (Medium)")
     print("gemini-4-neon-high        Gemini 4 Neon (High)")
     sys.exit(0)
+if args == ["usage", "--json"]:
+    print(json.dumps({{
+        "quotas": [
+            {{"display_name": "Gemini 4 Hydrogen", "remaining_fraction": 0.97, "reset_in_seconds": 3600}},
+            {{"display_name": "Gemini 4 Neon", "remaining_fraction": 0.42, "reset_time": "2h"}},
+        ]
+    }}))
+    sys.exit(0)
 if args == ["usage"]:
     print("Model Quotas: Gemini 4 Hydrogen 97% remaining")
     sys.exit(0)
@@ -653,7 +664,17 @@ for line in sys.stdin:
         cmd_input.value = "/usage"
         await pilot.press("enter")
         await _wait_until(
-            lambda: "Model Quotas: Gemini 4 Hydrogen 97% remaining" in _stream_text(stream),
+            lambda: all(
+                token in _stream_text(stream)
+                for token in (
+                    "Quotas",
+                    "Gemini 4 Hydrogen",
+                    "97%",
+                    "Gemini 4 Neon",
+                    "42%",
+                    "━",
+                )
+            ),
             timeout=4.0,
         )
         cmd_input.value = "/models"
@@ -982,11 +1003,15 @@ async def test_ascii_smooth_transitions_compositing_and_in_chat_status(tmp_path:
     thinking = render_ascii_frame(AgentState.THINKING, width=72, height=8, tick=3).plain
     responding = render_ascii_frame(AgentState.RESPONDING, width=72, height=8, tick=3).plain
     writing = render_ascii_frame(AgentState.WRITING, width=72, height=8, tick=3).plain
+    executing = render_ascii_frame(AgentState.EXECUTING, width=72, height=8, tick=3).plain
     permission = render_ascii_frame(AgentState.PERMISSION, width=72, height=8, tick=3).plain
 
-    for frame in (thinking, responding, writing, permission):
+    for frame in (thinking, responding, writing, executing, permission):
         assert frame.strip() != ""
-    assert len({thinking, responding, writing, permission}) == 4
+    assert len({thinking, responding, writing, executing, permission}) == 5
+    for glyph in ("░", "▒"):
+        assert glyph not in writing
+        assert glyph not in executing
 
     from_rows = [render_ascii_cells(AgentState.THINKING, y=y, width=60, height=8, tick=2.5) for y in range(8)]
     to_rows = [render_ascii_cells(AgentState.WRITING, y=y, width=60, height=8, tick=2.5) for y in range(8)]
@@ -1061,6 +1086,20 @@ for line in sys.stdin:
             }}],
         }},
     }})
+    wait_flag("go_cmd")
+    emit({{
+        "type": "assistant",
+        "message": {{
+            "id": "m1b",
+            "role": "assistant",
+            "content": [{{
+                "type": "tool_use",
+                "id": "toolu_2",
+                "name": "Bash",
+                "input": {{"command": "pytest -q"}},
+            }}],
+        }},
+    }})
     wait_flag("go_resp")
     emit({{
         "type": "assistant",
@@ -1132,7 +1171,13 @@ for line in sys.stdin:
         (flags / "go_tool").write_text("1", encoding="utf-8")
         await _wait_until(
             lambda: "Écriture · Write" in _stream_text(stream)
-            and "Exécution · Write" in str(turn_status.render()),
+            and "Écriture · Write" in str(turn_status.render()),
+            timeout=4.0,
+        )
+        (flags / "go_cmd").write_text("1", encoding="utf-8")
+        await _wait_until(
+            lambda: "Commande · Bash" in str(turn_status.render())
+            and app.active_session.state == AgentState.EXECUTING,
             timeout=4.0,
         )
         (flags / "go_resp").write_text("1", encoding="utf-8")
@@ -1149,3 +1194,109 @@ for line in sys.stdin:
         )
 
     assert app.transport.is_running is False
+
+
+def test_usage_card_json_and_text_parsing() -> None:
+    json_payload = {
+        "quotas": [
+            {"display_name": "Gemini 4 Hydrogen", "remaining_fraction": 0.97, "reset_in_seconds": 3600},
+            {"display_name": "Gemini 4 Neon", "remaining_fraction": 0.42, "reset_time": "2h"},
+            {"display_name": "Legacy Model", "remaining_fraction": 0.0, "disabled": True},
+        ]
+    }
+    panel_json = render_usage_card(
+        title="Quotas & Usage",
+        data=json_payload,
+        session_model="gemini-4-hydrogen-medium",
+        context_pct=18,
+        stats_label="12.4k tok · 140ms",
+        tool_count=3,
+    )
+    buf = io.StringIO()
+    Console(file=buf, width=90, force_terminal=False, no_color=True).print(panel_json)
+    rendered_json = buf.getvalue()
+    assert "Quotas & Usage" in rendered_json
+    assert "Gemini 4 Hydrogen" in rendered_json
+    assert "97%" in rendered_json
+    assert "Gemini 4 Neon" in rendered_json
+    assert "42%" in rendered_json
+    assert "━" in rendered_json
+    assert "gemini-4-hydrogen-medium" in rendered_json
+    assert "18%" in rendered_json
+
+    raw_fallback = (
+        "Session limit: 85% remaining (resets in 3h)\n"
+        "Weekly cap: 35% used (resets Fri)\n"
+    )
+    panel_text = render_usage_card(title="Claude Usage", raw_text=raw_fallback)
+    buf2 = io.StringIO()
+    Console(file=buf2, width=90, force_terminal=False, no_color=True).print(panel_text)
+    rendered_text = buf2.getvalue()
+    assert "Claude Usage" in rendered_text
+    assert "85%" in rendered_text
+    assert "65%" in rendered_text
+    assert "━" in rendered_text
+
+
+async def test_diff_drawer_manual_open_stays_open_on_clean_repo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg_dir = tmp_path / "cfg"
+    monkeypatch.setenv("AGWRAP_CONFIG_DIR", str(cfg_dir))
+
+    repo = tmp_path / "clean_repo"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / "README.md").write_text("# Clean Repo\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "init")
+
+    fake_claude = tmp_path / "fake_idle_claude.py"
+    fake_claude.write_text(
+        '''
+import json
+import sys
+
+sys.stdout.write(json.dumps({
+    "type": "system",
+    "subtype": "init",
+    "session_id": "44444444-5555-6666-7777-888888888888",
+    "model": "claude-sonnet-5",
+    "permissionMode": "default",
+}) + "\\n")
+sys.stdout.flush()
+for _ in sys.stdin:
+    pass
+''',
+        encoding="utf-8",
+    )
+
+    app = AgWrapApp(
+        adapter=ADAPTERS["claude"],
+        cmd=[sys.executable, str(fake_claude)],
+        cwd=repo,
+    )
+
+    async with app.run_test(size=(128, 38)) as pilot:
+        stream = app.query_one("#agent-stream", AtmosphericRichLog)
+        diff_pane = app.query_one("#diff-pane", DiffExplorerPane)
+        await _wait_until(lambda: "Session 44444444 ready" in _stream_text(stream), timeout=4.0)
+
+        assert diff_pane.has_class("hidden")
+
+        # User manually opens diff drawer on a clean repository via Ctrl+D
+        await pilot.press("ctrl+d")
+        await pilot.pause()
+        assert not diff_pane.has_class("hidden")
+
+        # Repeated periodic git refreshes on clean repo must NOT auto-close the pinned drawer
+        await app.refresh_git_state(force=True)
+        await pilot.pause()
+        await app.refresh_git_state(force=True)
+        await pilot.pause()
+        assert not diff_pane.has_class("hidden")
+
+        # Pressing Ctrl+D again explicitly closes it
+        await pilot.press("ctrl+d")
+        await pilot.pause()
+        assert diff_pane.has_class("hidden")

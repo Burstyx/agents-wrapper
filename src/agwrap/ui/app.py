@@ -101,6 +101,7 @@ class AgWrapCommandProvider(Provider):
             ("Session: Close Active Session", "Stop and close the active session", app.action_close_session),
             ("Agent: Cycle Permission Mode", "Cycle execution/permission mode (Shift+Tab)", app.action_cycle_permission_mode),
             ("View: Inspect Tool Outputs", "Open full tool outputs modal (Ctrl+O)", app.action_open_tools),
+            ("Agent: Show Usage & Quotas", "Display visual quota & context usage card (:usage)", lambda: app.run_worker(app._show_usage_card(), exclusive=False)),
             ("View: Toggle Diff Drawer", "Expand or collapse right Diff drawer (Ctrl+D)", app.action_toggle_diff),
             ("View: Toggle Fullscreen Diff", "Expand Diff view to fullscreen", lambda: app._apply_diff_state(open=True, fullscreen=not app._diff_fullscreen)),
             ("View: Toggle Thought Trail", "Expand or collapse the agent thinking block (Ctrl+T)", app.action_toggle_thinking),
@@ -231,6 +232,7 @@ class AgWrapApp(App[None]):
         self._diff_open: bool = False
         self._diff_fullscreen: bool = False
         self._diff_user_dismissed: bool = False
+        self._diff_user_pinned: bool = False
         self._last_diff_fp: str = ""
         self._banner_tick: int = 0
         self._banner_timer: Timer | None = None
@@ -691,7 +693,7 @@ class AgWrapApp(App[None]):
             else:
                 self._last_diff_fp = ""
                 self._diff_user_dismissed = False
-                if self._diff_open and not self._diff_focused():
+                if self._diff_open and not self._diff_user_pinned and not self._diff_focused():
                     self._apply_diff_state(open=False, fullscreen=False)
 
             self._update_banner()
@@ -946,6 +948,16 @@ class AgWrapApp(App[None]):
             preview = item.splitlines()[0][:80]
             self._write_wrapper_note(f"  [{idx}] {preview}")
 
+    async def _show_usage_card(self) -> None:
+        sess = self.active_session
+        if sess is None:
+            self._write_wrapper_note("No active session.", error=True)
+            return
+        if sess.adapter.name == "agy":
+            await sess.send_user_input("/usage")
+        else:
+            sess.append_usage_card(title="Claude Code Usage")
+
     async def _dispatch_wrapper_command(self, raw: str) -> None:
         parts = raw.split(maxsplit=1)
         cmd = parts[0].lower()
@@ -970,6 +982,8 @@ class AgWrapApp(App[None]):
             self.action_toggle_thinking()
         elif cmd == ":tools":
             self.action_open_tools()
+        elif cmd == ":usage":
+            await self._show_usage_card()
         elif cmd == ":model":
             if self.active_session is not None:
                 await self.active_session.switch_model(arg)
@@ -1008,12 +1022,15 @@ class AgWrapApp(App[None]):
         elif cmd == ":diff":
             lower_arg = arg.lower()
             if lower_arg in ("full", "fullscreen"):
+                self._diff_user_pinned = True
                 self._diff_user_dismissed = False
                 self._apply_diff_state(open=True, fullscreen=True)
             elif lower_arg in ("open", "split"):
+                self._diff_user_pinned = True
                 self._diff_user_dismissed = False
                 self._apply_diff_state(open=True, fullscreen=False)
             elif lower_arg in ("off", "hide", "close"):
+                self._diff_user_pinned = False
                 self._diff_user_dismissed = True
                 self._apply_diff_state(open=False, fullscreen=False)
             else:
@@ -1090,6 +1107,7 @@ class AgWrapApp(App[None]):
     def on_diff_explorer_pane_fullscreen_toggle_requested(
         self, _event: DiffExplorerPane.FullscreenToggleRequested
     ) -> None:
+        self._diff_user_pinned = True
         self._diff_user_dismissed = False
         self._apply_diff_state(open=True, fullscreen=not self._diff_fullscreen)
 
@@ -1129,10 +1147,12 @@ class AgWrapApp(App[None]):
 
     def action_toggle_diff(self) -> None:
         if self._diff_open:
+            self._diff_user_pinned = False
             self._diff_user_dismissed = True
             self._apply_diff_state(open=False, fullscreen=False)
             self.query_one("#command-input", CommandInput).focus()
         else:
+            self._diff_user_pinned = True
             self._diff_user_dismissed = False
             self._apply_diff_state(open=True, fullscreen=False)
 

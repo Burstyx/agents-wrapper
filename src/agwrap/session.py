@@ -7,7 +7,7 @@ import time
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from rich.console import RenderableType
 from rich.text import Text
@@ -29,6 +29,7 @@ from agwrap.events import (
     ToolCallEvent,
     ToolResultEvent,
     TurnResultEvent,
+    UsageReportEvent,
 )
 from agwrap.transports import (
     AGY_SIDECAR_COMMANDS,
@@ -38,6 +39,7 @@ from agwrap.transports import (
     normalize_agy_mode,
 )
 from agwrap.ui.markdown_fx import render_assistant_markdown
+from agwrap.ui.usage_fx import render_usage_card
 
 
 class AgentState(str, Enum):
@@ -45,6 +47,7 @@ class AgentState(str, Enum):
     THINKING = "thinking"
     RESPONDING = "responding"
     WRITING = "writing"
+    EXECUTING = "executing"
     PERMISSION = "permission"
     STOPPED = "stopped"
     EXITED = "exited"
@@ -54,6 +57,7 @@ ACTIVE_STATES = {
     AgentState.THINKING,
     AgentState.RESPONDING,
     AgentState.WRITING,
+    AgentState.EXECUTING,
     AgentState.PERMISSION,
 }
 
@@ -188,6 +192,23 @@ class AgentSession:
         for extra in lines[1:]:
             text.append("\n  " + extra, style="#e4e4e7")
         self._append_row(text)
+
+    def append_usage_card(
+        self,
+        title: str = "Quotas & Usage",
+        data: Any = None,
+        raw_text: str = "",
+    ) -> None:
+        card = render_usage_card(
+            title=title,
+            data=data,
+            raw_text=raw_text,
+            session_model=self.model,
+            context_pct=self.context_pct,
+            stats_label=self.stats_label,
+            tool_count=len(self.tool_records),
+        )
+        self._append_row(card)
 
     def _log_chat_status(self, state: AgentState, detail: str = "") -> None:
         if self.turn_started_at is None or state == self._last_chat_phase:
@@ -366,6 +387,11 @@ class AgentSession:
         if head == "/resume" and arg:
             self.append_user_echo(text)
             await self.resume_conversation(arg)
+            return
+
+        if head == "/usage" and self.adapter.name == "claude":
+            self.append_user_echo(text)
+            self.append_usage_card(title="Claude Code Usage")
             return
 
         is_agy_sidecar = self.adapter.name == "agy" and head in AGY_SIDECAR_COMMANDS
@@ -579,8 +605,9 @@ class AgentSession:
         if isinstance(event, ToolCallEvent):
             self._finalize_thinking()
             self._flush_delta_buf()
-            self._last_chat_phase = AgentState.WRITING
-            self._set_state(AgentState.WRITING, event.name)
+            tool_state = AgentState.WRITING if event.is_edit else AgentState.EXECUTING
+            self._last_chat_phase = tool_state
+            self._set_state(tool_state, event.name)
             self.tool_records.append(
                 ToolRecord(
                     tool_id=event.tool_id,
@@ -725,6 +752,17 @@ class AgentSession:
             self._append_row(row)
             self._set_state(AgentState.PERMISSION, "question")
             self._emit("question")
+            return
+
+        if isinstance(event, UsageReportEvent):
+            if event.is_error:
+                self.append_note(event.raw_text or "Usage unavailable.", error=True)
+            else:
+                self.append_usage_card(
+                    title=event.title,
+                    data=event.data,
+                    raw_text=event.raw_text,
+                )
             return
 
         if isinstance(event, NoticeEvent):
