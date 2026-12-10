@@ -52,15 +52,25 @@ OBSIDIAN_THEME = Theme(
     secondary="#a1a1aa",
     accent="#f4f4f5",
     foreground="#f4f4f5",
-    background="#09090b",
-    surface="#111113",
-    panel="#18181b",
+    background="ansi_default",
+    surface="ansi_default",
+    panel="ansi_default",
     boost="#27272a",
     warning="#fbbf24",
     error="#f87171",
     success="#4ade80",
     dark=True,
+    ansi=True,
     variables={
+        "ansi-background": "ansi_default",
+        "ansi-foreground": "ansi_default",
+        "scrollbar-background": "ansi_default",
+        "scrollbar-background-hover": "ansi_default",
+        "scrollbar-background-active": "ansi_default",
+        "scrollbar-corner-color": "ansi_default",
+        "scrollbar": "#3f3f46",
+        "scrollbar-hover": "#52525b",
+        "scrollbar-active": "#71717a",
         "footer-background": "ansi_default",
         "footer-foreground": "#71717a",
         "footer-key-background": "ansi_default",
@@ -70,6 +80,8 @@ OBSIDIAN_THEME = Theme(
         "footer-item-background": "ansi_default",
         "block-cursor-background": "#27272a",
         "block-cursor-foreground": "#fafafa",
+        "input-cursor-background": "ansi_default",
+        "input-cursor-foreground": "ansi_default",
         "input-selection-background": "#27272a",
     },
 )
@@ -196,7 +208,7 @@ class AgWrapApp(App[None]):
         debug_log: Path | None = None,
         open_launcher: bool = False,
     ) -> None:
-        super().__init__()
+        super().__init__(ansi_color=True)
         self.register_theme(OBSIDIAN_THEME)
         self.theme = "obsidian"
 

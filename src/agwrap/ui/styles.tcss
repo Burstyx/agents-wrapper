@@ -206,8 +206,9 @@ ListView > ListItem.--highlight {
 }
 
 #command-input .text-area--cursor {
-    background: #fafafa;
-    color: #09090b;
+    background: ansi_default;
+    color: ansi_default;
+    text-style: reverse;
 }
 
 #command-input .text-area--selection {

@@ -32,6 +32,7 @@ from agwrap.ui.ascii_fx import (
     render_ascii_frame,
     render_blended_cells,
 )
+from agwrap.ui.markdown_fx import render_assistant_markdown
 from agwrap.ui.usage_fx import render_usage_card
 from agwrap.ui.widgets import (
     AgentLauncherModal,
@@ -1130,8 +1131,21 @@ for line in sys.stdin:
         cmd_input = app.query_one("#command-input", CommandInput)
 
         await _wait_until(lambda: "Session 55555555 ready" in _stream_text(stream), timeout=4.0)
+        assert app.native_ansi_color is True
         assert app.screen.rich_style.bgcolor is not None and app.screen.rich_style.bgcolor.is_default
         assert stream.rich_style.bgcolor is not None and stream.rich_style.bgcolor.is_default
+
+        # Verify actual compositor strips emit native default background everywhere (no #0c0c0c / #000000)
+        for strip in app.screen._compositor.render_strips(app.screen.size):
+            for seg in strip:
+                bg = seg.style.bgcolor if seg.style else None
+                assert bg is None or bg.is_default, f"Unexpected solid background {bg!r} on {seg.text!r}"
+
+        md_console = Console(width=80, color_system="truecolor", force_terminal=True)
+        md_render = render_assistant_markdown("Use `foo()`\n\n```python\nx = 1\n```")
+        for seg in md_console.render(md_render):
+            bg = seg.style.bgcolor if seg.style else None
+            assert bg is None or bg.is_default, f"Unexpected markdown background {bg!r} on {seg.text!r}"
 
         # Verify smooth fade-in, crossfade, fade-out, and foreground quiet-zone preservation
         stream.clear()

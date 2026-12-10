@@ -8,6 +8,7 @@ from rich.console import Console, ConsoleOptions, JustifyMethod, RenderResult
 from rich.markdown import CodeBlock, Heading, Markdown
 from rich.syntax import Syntax
 from rich.text import Text
+from rich.theme import Theme as RichTheme
 
 
 class _ObsidianHeading(Heading):
@@ -53,6 +54,9 @@ class _ObsidianCodeBlock(CodeBlock):
         yield syntax
 
 
+_INLINE_CODE_THEME = RichTheme({"markdown.code": "bold #fafafa"})
+
+
 class ObsidianMarkdown(Markdown):
     """Markdown subclass styled cleanly to inherit the terminal's native background."""
 
@@ -63,6 +67,12 @@ class ObsidianMarkdown(Markdown):
         "code_block": _ObsidianCodeBlock,
     }
 
+    def __rich_console__(
+        self, console: Console, options: ConsoleOptions
+    ) -> RenderResult:
+        with console.use_theme(_INLINE_CODE_THEME, inherit=True):
+            yield from super().__rich_console__(console, options)
+
 
 def render_assistant_markdown(text: str) -> ObsidianMarkdown:
     """Format an assistant Markdown string for RichLog rendering."""
@@ -71,6 +81,4 @@ def render_assistant_markdown(text: str) -> ObsidianMarkdown:
         cleaned,
         code_theme="monokai",
         style="#e4e4e7",
-        inline_code_lexer="text",
-        inline_code_theme="monokai",
     )
