@@ -224,7 +224,7 @@ ListView > ListItem.--highlight {
     color: #71717a;
 }
 
-ConfirmRevertModal, PermissionModal, PermissionModeModal, AgentLauncherModal, SessionsModal, AskUserQuestionModal, ToolOutputsModal {
+ConfirmRevertModal, PermissionModal, PermissionModeModal, ResumeConversationModal, AgentLauncherModal, SessionsModal, AskUserQuestionModal, ToolOutputsModal {
     align: center middle;
     background: transparent;
 }
@@ -287,13 +287,22 @@ ConfirmRevertModal, PermissionModal, PermissionModeModal, AgentLauncherModal, Se
     border: round #5b4b8a;
 }
 
-#launcher-title, #mode-title, #sessions-title, #question-title {
+#resume-dialog {
+    width: 86;
+    max-width: 94%;
+    height: 84%;
+    padding: 1 2;
+    background: ansi_default;
+    border: round #5b4b8a;
+}
+
+#launcher-title, #mode-title, #resume-title, #sessions-title, #question-title {
     text-style: bold;
     color: #c4b5fd;
     margin-bottom: 0;
 }
 
-#launcher-subtitle, #mode-subtitle, #sessions-subtitle {
+#launcher-subtitle, #mode-subtitle, #resume-subtitle, #sessions-subtitle {
     color: #71717a;
     margin-bottom: 1;
 }
@@ -311,7 +320,25 @@ ConfirmRevertModal, PermissionModal, PermissionModeModal, AgentLauncherModal, Se
     margin-bottom: 1;
 }
 
-LauncherItem, PermissionModeItem, SessionModalItem, _QuestionOptionItem {
+#resume-list {
+    height: 1fr;
+    min-height: 6;
+    background: transparent;
+    border: round #27272a;
+    margin-bottom: 1;
+}
+
+#resume-preview {
+    height: 8;
+    max-height: 10;
+    background: transparent;
+    border: round #27272a;
+    padding: 0 1;
+    margin-bottom: 1;
+    scrollbar-gutter: stable;
+}
+
+LauncherItem, PermissionModeItem, ResumeConversationItem, SessionModalItem, _QuestionOptionItem {
     height: auto;
     min-height: 2;
     padding: 0 1;
@@ -324,7 +351,7 @@ LauncherItem, PermissionModeItem, SessionModalItem, _QuestionOptionItem {
     margin-bottom: 1;
 }
 
-#launcher-model, #launcher-resume, #question-custom {
+#launcher-model, #launcher-resume, #resume-filter, #question-custom {
     width: 1fr;
     background: transparent;
     color: #f4f4f5;
@@ -334,7 +361,7 @@ LauncherItem, PermissionModeItem, SessionModalItem, _QuestionOptionItem {
     display: none;
 }
 
-#launcher-model.visible, #launcher-resume.visible, #question-custom.visible {
+#launcher-model.visible, #launcher-resume.visible, #resume-filter.visible, #question-custom.visible {
     display: block;
 }
 

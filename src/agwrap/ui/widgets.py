@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from pathlib import Path
 
 from rich.color import Color as RichColor
 from rich.segment import Segment, Segments
@@ -28,6 +29,7 @@ from agwrap.adapters import (
 from agwrap.events import AskUserQuestionEvent, PermissionRequestEvent
 from agwrap.files import append_prompt_history, load_prompt_history
 from agwrap.git_diff import FileChange, RepoState
+from agwrap.history import SavedConversation, discover_conversations, format_relative_time
 from agwrap.session import ACTIVE_STATES, AgentSession, AgentState, ToolRecord
 
 _SPINNER_FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
@@ -926,6 +928,279 @@ class PermissionModeModal(ModalScreen[str | None]):
             self.dismiss(self._modes[idx])
 
     def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
+class ResumeConversationItem(ListItem):
+    """Row representing a saved Claude Code or Antigravity conversation in ResumeConversationModal."""
+
+    def __init__(
+        self,
+        idx: int,
+        conversation: SavedConversation,
+        *,
+        show_workspace: bool = False,
+    ) -> None:
+        self.conversation = conversation
+        txt = Text(no_wrap=True, overflow="ellipsis")
+        txt.append(f"{idx} ", style="bold #71717a")
+        badge_style = "bold #c4b5fd" if conversation.adapter == "claude" else "bold #a78bfa"
+        txt.append(conversation.adapter, style=badge_style)
+        txt.append(" · ", style="#3f3f46")
+        title_clean = conversation.title.strip() or f"{conversation.adapter} · {conversation.id[:8]}"
+        if len(title_clean) > 54:
+            title_clean = title_clean[:53].rstrip() + "…"
+        txt.append(title_clean, style="bold #f4f4f5")
+        age = format_relative_time(conversation.updated_at)
+        if age:
+            txt.append(f"  {age}", style="#71717a")
+
+        meta_parts: list[str] = [conversation.id[:8]]
+        if conversation.git_branch:
+            meta_parts.append(f"⎇ {conversation.git_branch}")
+        if conversation.turns > 0:
+            meta_parts.append(f"{conversation.turns} tours")
+        if conversation.model:
+            meta_parts.append(conversation.model)
+        if show_workspace and conversation.cwd:
+            ws_name = conversation.cwd.rstrip("/").rsplit("/", 1)[-1] or conversation.cwd
+            meta_parts.append(f"📁 {ws_name}")
+        txt.append("\n   " + " · ".join(meta_parts), style="dim #71717a")
+        super().__init__(Static(txt, markup=False))
+
+
+class ResumeConversationModal(ModalScreen[tuple[str, SavedConversation] | None]):
+    """100% keyboard-first modal browser to resume past Claude Code or agy conversations."""
+
+    BINDINGS = [
+        Binding("j", "cursor_down", "Down", show=False),
+        Binding("k", "cursor_up", "Up", show=False),
+        Binding("o", "open_new_session", "New tab", show=False),
+        Binding("slash", "toggle_filter", "Filter", show=False),
+        Binding("f", "cycle_agent_filter", "Agent filter", show=False),
+        Binding("a", "toggle_all_workspaces", "All workspaces", show=False),
+        Binding("r", "refresh_list", "Refresh", show=False),
+        Binding("1", "pick_index(0)", "1", show=False),
+        Binding("2", "pick_index(1)", "2", show=False),
+        Binding("3", "pick_index(2)", "3", show=False),
+        Binding("4", "pick_index(3)", "4", show=False),
+        Binding("5", "pick_index(4)", "5", show=False),
+        Binding("6", "pick_index(5)", "6", show=False),
+        Binding("7", "pick_index(6)", "7", show=False),
+        Binding("8", "pick_index(7)", "8", show=False),
+        Binding("9", "pick_index(8)", "9", show=False),
+        Binding("escape", "cancel_or_unfocus", "Cancel", show=False),
+    ]
+
+    def __init__(
+        self,
+        cwd: Path,
+        active_adapter: str | None = None,
+        agy_base_cmd: list[str] | None = None,
+    ) -> None:
+        super().__init__()
+        self._cwd = cwd
+        self._active_adapter = active_adapter
+        self._agy_base_cmd = list(agy_base_cmd) if agy_base_cmd else None
+        self._all_items: list[SavedConversation] = []
+        self._filtered_items: list[SavedConversation] = []
+        self._agent_filter: str | None = None
+        self._all_workspaces: bool = False
+        self._loading: bool = True
+
+    def compose(self):
+        with Vertical(id="resume-dialog"):
+            yield Static("◈ Reprendre une conversation", id="resume-title", markup=False)
+            yield Static("Chargement des conversations…", id="resume-subtitle", markup=False)
+            yield Input(
+                id="resume-filter",
+                placeholder="Filtrer par titre, ID, branche ou modèle… (Entrée liste · Échap retour)",
+                compact=True,
+            )
+            yield ListView(id="resume-list")
+            yield RichLog(id="resume-preview", highlight=False, markup=False, wrap=True)
+            yield Static(
+                "↑↓/jk naviguer · Entrée reprendre · o nouvel onglet · / filtrer · f agent · a tous dossiers · 1-9 direct · Échap",
+                classes="modal-hints",
+                markup=False,
+            )
+
+    async def on_mount(self) -> None:
+        self.query_one("#resume-list", ListView).focus()
+        self.run_worker(self._load_conversations(), exclusive=True)
+
+    async def _load_conversations(self) -> None:
+        self._loading = True
+        self._update_subtitle()
+        items = await discover_conversations(
+            self._cwd,
+            adapter=None,
+            agy_base_cmd=self._agy_base_cmd,
+            include_all_workspaces=self._all_workspaces,
+            limit=50,
+        )
+        self._all_items = items
+        self._loading = False
+        await self._rebuild_list()
+
+    def _update_subtitle(self) -> None:
+        agent_label = self._agent_filter or "Tous"
+        scope_label = "tous dossiers" if self._all_workspaces else (self._cwd.name or str(self._cwd))
+        if self._loading:
+            msg = f"Chargement · Agent: {agent_label} · Dossier: {scope_label}…"
+        else:
+            count = len(self._filtered_items)
+            msg = f"{count} conversation(s) · Agent: {agent_label} · Dossier: {scope_label}"
+        self.query_one("#resume-subtitle", Static).update(msg)
+
+    async def _rebuild_list(self) -> None:
+        query = self.query_one("#resume-filter", Input).value.strip().lower()
+        lv = self.query_one("#resume-list", ListView)
+        filtered: list[SavedConversation] = []
+        for conv in self._all_items:
+            if self._agent_filter and conv.adapter != self._agent_filter:
+                continue
+            if query:
+                haystack = " ".join(
+                    p for p in (conv.title, conv.id, conv.git_branch or "", conv.model or "", conv.cwd) if p
+                ).lower()
+                if query not in haystack:
+                    continue
+            filtered.append(conv)
+
+        self._filtered_items = filtered
+        self._update_subtitle()
+
+        await lv.clear()
+        if not filtered:
+            msg = "Aucune conversation sauvegardée trouvée pour ce filtre."
+            self._render_preview(None, empty_message=msg)
+            return
+
+        for idx, conv in enumerate(filtered, start=1):
+            await lv.append(
+                ResumeConversationItem(idx, conv, show_workspace=self._all_workspaces)
+            )
+        lv.index = 0
+        self._render_preview(filtered[0])
+        if not self.query_one("#resume-filter", Input).has_focus:
+            lv.focus()
+
+    def _render_preview(
+        self,
+        conv: SavedConversation | None,
+        *,
+        empty_message: str = "",
+    ) -> None:
+        prev = self.query_one("#resume-preview", RichLog)
+        prev.clear()
+        if conv is None:
+            if empty_message:
+                prev.write(Text(empty_message, style="dim #71717a"))
+            return
+
+        header = Text()
+        header.append(f"{conv.adapter}", style="bold #c4b5fd")
+        header.append(f" · {conv.id}", style="dim #71717a")
+        if conv.cwd:
+            header.append(f" · {conv.cwd}", style="dim #52525b")
+        prev.write(header)
+
+        if not conv.preview:
+            prev.write(Text("  (Aucun aperçu textuel local — reprise complète par ID)", style="dim #52525b"))
+            return
+
+        for turn in conv.preview[-4:]:
+            row = Text()
+            if turn.role == "user":
+                row.append("❯ ", style="bold #a78bfa")
+                row.append(turn.text, style="#e4e4e7")
+            else:
+                row.append("↳ ", style="dim #71717a")
+                row.append(turn.text, style="#a1a1aa")
+            prev.write(row)
+
+    def _highlighted_conversation(self) -> SavedConversation | None:
+        lv = self.query_one("#resume-list", ListView)
+        item = lv.highlighted_child
+        if isinstance(item, ResumeConversationItem):
+            return item.conversation
+        return None
+
+    def _filter_focused(self) -> bool:
+        return self.query_one("#resume-filter", Input).has_focus
+
+    def on_list_view_highlighted(self, event: ListView.Highlighted) -> None:
+        if isinstance(event.item, ResumeConversationItem):
+            self._render_preview(event.item.conversation)
+
+    def on_list_view_selected(self, event: ListView.Selected) -> None:
+        if isinstance(event.item, ResumeConversationItem):
+            self.dismiss(("resume", event.item.conversation))
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id == "resume-filter":
+            self.run_worker(self._rebuild_list(), exclusive=False)
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id == "resume-filter":
+            self.query_one("#resume-list", ListView).focus()
+
+    def action_cursor_down(self) -> None:
+        if not self._filter_focused():
+            self.query_one("#resume-list", ListView).action_cursor_down()
+
+    def action_cursor_up(self) -> None:
+        if not self._filter_focused():
+            self.query_one("#resume-list", ListView).action_cursor_up()
+
+    def action_open_new_session(self) -> None:
+        if self._filter_focused():
+            return
+        conv = self._highlighted_conversation()
+        if conv is not None:
+            self.dismiss(("new", conv))
+
+    def action_toggle_filter(self) -> None:
+        if self._filter_focused():
+            return
+        inp = self.query_one("#resume-filter", Input)
+        inp.add_class("visible")
+        inp.focus()
+
+    def action_cycle_agent_filter(self) -> None:
+        if self._filter_focused():
+            return
+        order = (None, "claude", "agy")
+        cur_idx = order.index(self._agent_filter) if self._agent_filter in order else 0
+        self._agent_filter = order[(cur_idx + 1) % len(order)]
+        self.run_worker(self._rebuild_list(), exclusive=False)
+
+    def action_toggle_all_workspaces(self) -> None:
+        if self._filter_focused():
+            return
+        self._all_workspaces = not self._all_workspaces
+        self.run_worker(self._load_conversations(), exclusive=True)
+
+    def action_refresh_list(self) -> None:
+        if self._filter_focused():
+            return
+        self.run_worker(self._load_conversations(), exclusive=True)
+
+    def action_pick_index(self, idx: int) -> None:
+        if self._filter_focused():
+            return
+        if 0 <= idx < len(self._filtered_items):
+            self.dismiss(("resume", self._filtered_items[idx]))
+
+    def action_cancel_or_unfocus(self) -> None:
+        inp = self.query_one("#resume-filter", Input)
+        if inp.has_focus:
+            if inp.value:
+                inp.value = ""
+            inp.remove_class("visible")
+            self.query_one("#resume-list", ListView).focus()
+            return
         self.dismiss(None)
 
 

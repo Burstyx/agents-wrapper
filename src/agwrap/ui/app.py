@@ -28,7 +28,9 @@ from agwrap.git_diff import (
     stage_file,
     unstage_file,
 )
+from agwrap.history import PreviewTurn, SavedConversation
 from agwrap.session import ACTIVE_STATES, AgentSession, AgentState
+from agwrap.transports import _derive_agy_base_cmd
 from agwrap.ui.ascii_fx import AtmosphericRichLog
 from agwrap.ui.widgets import (
     AgentLauncherModal,
@@ -40,6 +42,7 @@ from agwrap.ui.widgets import (
     HairlineScrollBarRender,
     PermissionModal,
     PermissionModeModal,
+    ResumeConversationModal,
     SessionsModal,
     StatusBanner,
     ThinkingPanel,
@@ -114,13 +117,14 @@ class AgWrapCommandProvider(Provider):
             ("Session: Open Sessions Modal", "View & switch parallel sessions (Ctrl+S)", app.action_open_sessions),
             ("Session: New Parallel Session", "Open Agent Launcher for Claude / agy (Ctrl+N)", app.action_new_session),
             ("Session: Close Active Session", "Stop and close the active session", app.action_close_session),
+            ("Session: Resume Saved Conversation", "Browse & resume past Claude / agy conversations (Ctrl+R)", app.action_open_resume),
             ("Agent: Select Execution Mode", "Choose execution/permission mode (Shift+Tab)", app.action_open_mode_picker),
             ("View: Inspect Tool Outputs", "Open full tool outputs modal (Ctrl+O)", app.action_open_tools),
             ("Agent: Show Usage & Quotas", "Display visual quota & context usage card (:usage)", lambda: app.run_worker(app._show_usage_card(), exclusive=False)),
             ("View: Toggle Diff Drawer", "Expand or collapse right Diff drawer (Ctrl+D)", app.action_toggle_diff),
             ("View: Toggle Fullscreen Diff", "Expand Diff view to fullscreen", lambda: app._apply_diff_state(open=True, fullscreen=not app._diff_fullscreen)),
             ("View: Toggle Thought Trail", "Expand or collapse the agent thinking block (Ctrl+T)", app.action_toggle_thinking),
-            ("Git: Refresh Diffs", "Force rescan Git status & diffs (Ctrl+R)", app.action_refresh_diffs),
+            ("Git: Refresh Diffs", "Force rescan Git status & diffs (F5 / :refresh)", app.action_refresh_diffs),
             ("Git: Stage / Unstage File", "Toggle stage state for selected file", app.action_stage_toggle),
             ("Git: Revert Selected File", "Discard edits or delete untracked file", app.action_revert_selected),
             ("Agent: Interrupt Turn", "Interrupt the active agent turn (Ctrl+X)", app.action_interrupt_agent),
@@ -175,12 +179,13 @@ class AgWrapApp(App[None]):
     BINDINGS = [
         Binding("ctrl+s", "open_sessions", "Sessions", priority=True),
         Binding("ctrl+n", "new_session", "New", priority=True),
+        Binding("ctrl+r", "open_resume", "Resume", priority=True),
         Binding("shift+tab", "open_mode_picker", "Mode", priority=True),
         Binding("ctrl+o", "open_tools", "Tools", priority=True),
         Binding("ctrl+d", "toggle_diff", "Diff", priority=True),
         Binding("ctrl+t", "toggle_thinking", "Thought", priority=True),
         Binding("ctrl+x", "interrupt_agent", "Stop", priority=True),
-        Binding("ctrl+r", "refresh_diffs", "Refresh", show=False, priority=True),
+        Binding("f5", "refresh_diffs", "Refresh", show=False, priority=True),
         Binding("ctrl+l", "clear_stream", "Clear", show=False, priority=True),
         Binding("f2", "cycle_focus", "Focus", priority=True),
         Binding("ctrl+q", "quit", "Quit", priority=True),
@@ -425,6 +430,7 @@ class AgWrapApp(App[None]):
         sandbox: bool = False,
         debug_log: Path | None = None,
         title: str | None = None,
+        initial_preview: list[PreviewTurn] | None = None,
     ) -> AgentSession:
         self._session_counter += 1
         sid = f"s{self._session_counter}"
@@ -444,6 +450,7 @@ class AgWrapApp(App[None]):
             effort=effort,
             sandbox=sandbox,
             debug_log=debug_log,
+            initial_preview=initial_preview,
         )
         self.sessions.append(session)
         await self.switch_session(sid)
@@ -554,6 +561,10 @@ class AgWrapApp(App[None]):
             streams = self.query("#agent-stream")
             if streams and session.entries:
                 streams.first(RichLog).write(session.entries[-1])
+        elif kind == "clear":
+            streams = self.query("#agent-stream")
+            if streams:
+                streams.first(RichLog).clear()
         elif kind == "preview":
             self._sync_live_preview(session)
         elif kind == "thinking":
@@ -940,6 +951,8 @@ class AgWrapApp(App[None]):
         inp.record_history(raw)
         if raw.lower() == "/mode":
             self.action_open_mode_picker()
+        elif raw.lower() == "/resume":
+            self.action_open_resume()
         elif raw.startswith(":") and "\n" not in raw:
             await self._dispatch_wrapper_command(raw)
         else:
@@ -1022,7 +1035,7 @@ class AgWrapApp(App[None]):
                     self.action_open_mode_picker()
         elif cmd == ":resume":
             if not arg:
-                self._write_wrapper_note("Usage: :resume <session-id>", error=True)
+                self.action_open_resume()
             elif self.active_session is not None:
                 await self.active_session.resume_conversation(arg)
         elif cmd == ":queue":
@@ -1206,6 +1219,62 @@ class AgWrapApp(App[None]):
             SessionsModal(self.sessions, self._active_session_id),
             _on_modal_result,
         )
+
+    def action_open_resume(self) -> None:
+        if isinstance(self.screen, ResumeConversationModal) or len(self.screen_stack) > 1:
+            return
+        sess = self.active_session
+        agy_sess = next((s for s in self.sessions if s.adapter.name == "agy"), None)
+        agy_cmd = _derive_agy_base_cmd(agy_sess.cmd) if agy_sess is not None else list(ADAPTERS["agy"].default_cmd)
+
+        def _on_resume_choice(result: tuple[str, SavedConversation] | None) -> None:
+            if self._unmounting:
+                return
+            if result is None:
+                if self.active_session is not None:
+                    self.query_one("#command-input", CommandInput).focus()
+                return
+            action, conv = result
+            self.run_worker(self._resume_selected_conversation(action, conv), exclusive=False)
+
+        self.push_screen(
+            ResumeConversationModal(
+                self.cwd,
+                active_adapter=(sess.adapter.name if sess is not None else None),
+                agy_base_cmd=agy_cmd,
+            ),
+            _on_resume_choice,
+        )
+
+    async def _resume_selected_conversation(
+        self,
+        action: str,
+        conv: SavedConversation,
+    ) -> None:
+        sess = self.active_session
+        if action == "resume" and sess is not None and sess.adapter.name == conv.adapter:
+            await sess.resume_conversation(
+                conv.id,
+                preview=conv.preview,
+                title_hint=conv.title,
+            )
+        else:
+            existing = next((s for s in self.sessions if s.adapter.name == conv.adapter), None)
+            adapter = ADAPTERS[conv.adapter]
+            cmd = list(existing.cmd) if existing is not None else list(adapter.default_cmd)
+            raw_title = conv.title.strip()
+            short_title = (
+                (raw_title[:25].rstrip() + "…") if len(raw_title) > 26 else raw_title
+            ) or f"{adapter.name}-{conv.id[:8]}"
+            await self.create_session(
+                adapter=adapter,
+                cmd=cmd,
+                resume_id=conv.id,
+                title=short_title,
+                initial_preview=conv.preview,
+            )
+        if not self._unmounting:
+            self.query_one("#command-input", CommandInput).focus()
 
     def action_open_tools(self) -> None:
         if isinstance(self.screen, ToolOutputsModal):

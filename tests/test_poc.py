@@ -23,6 +23,12 @@ from agwrap.git_diff import (
     stage_file,
     unstage_file,
 )
+from agwrap.history import (
+    PreviewTurn,
+    discover_conversations,
+    encode_claude_project_dir,
+    record_conversation_snapshot,
+)
 from agwrap.session import AgentState
 from agwrap.transports import build_agy_argv, build_claude_argv
 from agwrap.ui.app import AgWrapApp, OBSIDIAN_THEME
@@ -43,6 +49,8 @@ from agwrap.ui.widgets import (
     LauncherItem,
     PermissionModal,
     PermissionModeModal,
+    ResumeConversationItem,
+    ResumeConversationModal,
     SessionModalItem,
     SessionsModal,
     StatusBanner,
@@ -1404,3 +1412,213 @@ for _ in sys.stdin:
         await app.refresh_git_state(force=True, from_agent=True)
         await pilot.pause()
         assert diff_pane.has_class("hidden")
+
+
+async def test_resume_conversation_modal_claude_and_agy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg_dir = tmp_path / "cfg"
+    claude_cfg = tmp_path / "claude_cfg"
+    monkeypatch.setenv("AGWRAP_CONFIG_DIR", str(cfg_dir))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(claude_cfg))
+
+    repo = tmp_path / "resume_ws"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / "README.md").write_text("# Resume WS\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "init")
+
+    # 1) Seed a native Claude Code JSONL transcript under CLAUDE_CONFIG_DIR/projects/<slug>
+    claude_sid = "11111111-2222-3333-4444-555555555555"
+    proj_dir = claude_cfg / "projects" / encode_claude_project_dir(repo)
+    proj_dir.mkdir(parents=True)
+    (proj_dir / f"{claude_sid}.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps({"type": "summary", "summary": "Fix auth middleware", "sessionId": claude_sid}),
+                json.dumps(
+                    {
+                        "type": "user",
+                        "sessionId": claude_sid,
+                        "cwd": str(repo),
+                        "gitBranch": "feat/auth",
+                        "timestamp": "2026-12-10T10:00:00Z",
+                        "message": {"role": "user", "content": "Audit JWT verification"},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "sessionId": claude_sid,
+                        "timestamp": "2026-12-10T10:00:05Z",
+                        "message": {
+                            "model": "claude-sonnet-5",
+                            "content": [{"type": "text", "text": "Fixed token expiry check in middleware.py"}],
+                        },
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # 2) Seed fake agy supporting `conversations list --json` and an out-of-workspace snapshot
+    fake_agy = tmp_path / "fake_agy_hist.py"
+    fake_agy.write_text(
+        f'''
+import json
+import sys
+
+args = sys.argv[1:]
+if args == ["conversations", "list", "--json"]:
+    print(json.dumps([{{
+        "id": "99999999-aaaa-bbbb-cccc-dddddddddddd",
+        "name": "Refactor agy transport",
+        "cwd": {str(repo)!r},
+        "last_active": "2026-12-10T09:50:00Z",
+        "steps": 4,
+    }}]))
+    sys.exit(0)
+''',
+        encoding="utf-8",
+    )
+
+    other_ws = tmp_path / "other_ws"
+    other_ws.mkdir()
+    record_conversation_snapshot(
+        "88888888-7777-6666-5555-444444444444",
+        "claude",
+        other_ws,
+        title="Other project task",
+        preview=[PreviewTurn("user", "Inspect other repo")],
+        turns=1,
+    )
+
+    ws_items = await discover_conversations(
+        repo,
+        agy_base_cmd=[sys.executable, str(fake_agy)],
+        include_all_workspaces=False,
+    )
+    ws_ids = {c.id for c in ws_items}
+    assert claude_sid in ws_ids
+    assert "99999999-aaaa-bbbb-cccc-dddddddddddd" in ws_ids
+    assert "88888888-7777-6666-5555-444444444444" not in ws_ids
+
+    claude_item = next(c for c in ws_items if c.id == claude_sid)
+    assert claude_item.title == "Fix auth middleware"
+    assert claude_item.git_branch == "feat/auth"
+    assert len(claude_item.preview) == 2
+
+    all_items = await discover_conversations(
+        repo,
+        agy_base_cmd=[sys.executable, str(fake_agy)],
+        include_all_workspaces=True,
+    )
+    assert "88888888-7777-6666-5555-444444444444" in {c.id for c in all_items}
+
+    # 3) E2E UI test: Ctrl+R opens ResumeConversationModal, previews, filters, resumes, & 'o' opens new tab
+    launch_log = tmp_path / "resume_launches.jsonl"
+    fake_claude = tmp_path / "fake_resume_claude.py"
+    fake_claude.write_text(
+        f'''
+import json
+import sys
+from pathlib import Path
+
+LOG = Path({str(launch_log)!r})
+with LOG.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(sys.argv[1:]) + "\\n")
+
+sid = "00000000-0000-0000-0000-000000000001"
+if "--resume" in sys.argv:
+    idx = sys.argv.index("--resume")
+    if idx + 1 < len(sys.argv):
+        sid = sys.argv[idx + 1]
+
+sys.stdout.write(json.dumps({{
+    "type": "system",
+    "subtype": "init",
+    "session_id": sid,
+    "model": "claude-sonnet-5",
+    "permissionMode": "default",
+}}) + "\\n")
+sys.stdout.flush()
+for _ in sys.stdin:
+    pass
+''',
+        encoding="utf-8",
+    )
+
+    app = AgWrapApp(
+        adapter=ADAPTERS["claude"],
+        cmd=[sys.executable, str(fake_claude)],
+        cwd=repo,
+    )
+
+    async with app.run_test(size=(128, 38)) as pilot:
+        stream = app.query_one("#agent-stream", AtmosphericRichLog)
+        cmd_input = app.query_one("#command-input", CommandInput)
+        await _wait_until(lambda: "Session 00000000 ready" in _stream_text(stream), timeout=4.0)
+
+        await pilot.press("ctrl+r")
+        await _wait_until(lambda: isinstance(app.screen, ResumeConversationModal), timeout=4.0)
+        assert len(app.screen.query("Button")) == 0
+
+        await _wait_until(
+            lambda: isinstance(app.screen, ResumeConversationModal)
+            and any(
+                isinstance(it, ResumeConversationItem) and it.conversation.id == claude_sid
+                for it in app.screen.query_one("#resume-list", ListView).children
+            )
+            and "Fixed token expiry check" in _stream_text(app.screen.query_one("#resume-preview", RichLog)),
+            timeout=4.0,
+        )
+
+        # Inline filter with '/' and Esc back to list without closing modal
+        await pilot.press("slash")
+        await pilot.pause()
+        flt = app.screen.query_one("#resume-filter", Input)
+        assert flt.has_class("visible") and flt.has_focus
+        for ch in "auth":
+            await pilot.press(ch)
+        await _wait_until(
+            lambda: "1 conversation(s)" in str(app.screen.query_one("#resume-subtitle").render()),
+            timeout=4.0,
+        )
+        await pilot.press("escape")
+        await pilot.pause()
+        assert isinstance(app.screen, ResumeConversationModal)
+
+        # Press Enter to resume inside active session + show muted recap
+        await pilot.press("enter")
+        await _wait_until(
+            lambda: not isinstance(app.screen, ResumeConversationModal)
+            and "Aperçu des derniers échanges" in _stream_text(stream)
+            and "Audit JWT verification" in _stream_text(stream),
+            timeout=4.0,
+        )
+        assert app.active_session.state == AgentState.IDLE
+        launches = [json.loads(ln) for ln in launch_log.read_text(encoding="utf-8").splitlines()]
+        assert len(launches) == 2
+        assert "--resume" in launches[-1] and claude_sid in launches[-1]
+
+        # Open via `:resume` without argument and press 'o' to open in a new parallel tab
+        cmd_input.focus()
+        cmd_input.value = ":resume"
+        await pilot.press("enter")
+        await _wait_until(
+            lambda: isinstance(app.screen, ResumeConversationModal)
+            and any(
+                isinstance(it, ResumeConversationItem)
+                for it in app.screen.query_one("#resume-list", ListView).children
+            ),
+            timeout=4.0,
+        )
+        await pilot.press("o")
+        await _wait_until(
+            lambda: not isinstance(app.screen, ResumeConversationModal) and len(app.sessions) == 2,
+            timeout=4.0,
+        )
+

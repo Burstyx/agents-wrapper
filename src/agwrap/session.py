@@ -36,6 +36,11 @@ from agwrap.events import (
     TurnResultEvent,
     UsageReportEvent,
 )
+from agwrap.history import (
+    PreviewTurn,
+    load_conversation_preview,
+    record_conversation_snapshot,
+)
 from agwrap.transports import (
     AGY_SIDECAR_COMMANDS,
     AgentTransport,
@@ -109,6 +114,7 @@ class AgentSession:
         effort: str | None = None,
         sandbox: bool = False,
         debug_log: Path | None = None,
+        initial_preview: list[PreviewTurn] | None = None,
     ) -> None:
         self.id = session_id
         self.title = title
@@ -124,6 +130,10 @@ class AgentSession:
         self.effort = effort
         self.sandbox = sandbox
         self.debug_log = debug_log
+        self._initial_preview: list[PreviewTurn] = list(initial_preview or [])
+        self._recent_turns: list[PreviewTurn] = list(initial_preview or [])[-6:]
+        self._turn_count: int = 0
+        self._conv_title: str | None = None
 
         self.transport: AgentTransport = create_transport(
             adapter=self.adapter,
@@ -231,11 +241,65 @@ class AgentSession:
             return
         self._append_row(row)
 
+    def append_resume_recap(self, conversation_id: str, preview: list[PreviewTurn]) -> None:
+        turns = [p for p in preview if p.text.strip()][-4:]
+        if not turns:
+            return
+        header = Text()
+        header.append(f"  ◈ Aperçu des derniers échanges ({conversation_id[:8]})", style="dim #71717a")
+        self._append_row(header)
+        for turn in turns:
+            snippet = _first_line_preview(turn.text, limit=140)
+            row = Text()
+            if turn.role == "user":
+                row.append("  ❯ ", style="dim #a78bfa")
+                row.append(snippet, style="dim #71717a")
+            else:
+                row.append("  ↳ ", style="dim #52525b")
+                row.append(snippet, style="dim #52525b")
+            self._append_row(row)
+
+    def _record_turn(self, role: str, text: str) -> None:
+        cleaned = " ".join(text.strip().split())
+        if not cleaned:
+            return
+        if role == "user" and not self._conv_title:
+            self._conv_title = _first_line_preview(text, limit=80)
+        self._recent_turns.append(PreviewTurn(role=role, text=cleaned[:240]))
+        if len(self._recent_turns) > 6:
+            self._recent_turns = self._recent_turns[-6:]
+        self._sync_conversation_index()
+
+    def _sync_conversation_index(self) -> None:
+        if self._turn_count <= 0 and not self._recent_turns:
+            return
+        cid = self.transport.session_id or self.resume_id
+        if not cid:
+            return
+        record_conversation_snapshot(
+            cid,
+            self.adapter.name,
+            self.cwd,
+            title=self._conv_title,
+            model=self.model,
+            preview=self._recent_turns,
+            turns=self._turn_count,
+        )
+
     async def start(self, rows: int = 36, cols: int = 100) -> None:
         self._closed = False
         self.append_note(
             f"Session «{self.title}» [{self.adapter.name}/{self.transport.transport_name}] -> {' '.join(self.cmd)}"
         )
+        if self.resume_id:
+            recap = (
+                list(self._initial_preview)
+                if self._initial_preview
+                else load_conversation_preview(self.adapter.name, self.resume_id, self.cwd)
+            )
+            if recap:
+                self._recent_turns = list(recap)[-6:]
+                self.append_resume_recap(self.resume_id, recap)
         try:
             await self.transport.start(rows=rows, cols=cols)
             self.state = AgentState.IDLE
@@ -281,6 +345,7 @@ class AgentSession:
         self.entries.clear()
         self.delta_buf = ""
         self._emit("preview")
+        self._emit("clear")
 
     def clear_queue(self) -> int:
         count = len(self.prompt_queue)
@@ -326,13 +391,21 @@ class AgentSession:
             )
         self._emit("state")
 
-    async def resume_conversation(self, conversation_id: str) -> None:
+    async def resume_conversation(
+        self,
+        conversation_id: str,
+        *,
+        preview: list[PreviewTurn] | None = None,
+        title_hint: str | None = None,
+    ) -> None:
         cid = conversation_id.strip()
         if not cid:
             self.append_note("Usage: :resume <session-id>", error=True)
             return
         self.resume_id = cid
         self.continue_session = False
+        if title_hint and title_hint.strip() and self.title.startswith(f"{self.adapter.name}-"):
+            self.title = _first_line_preview(title_hint, limit=28)
         self.clear_entries()
         self.tool_records.clear()
         self.prompt_queue.clear()
@@ -342,7 +415,17 @@ class AgentSession:
         self._last_chat_phase = None
         self.pending_permission = None
         self.pending_question = None
-        self.append_note(f"Reprise de la conversation {cid}…")
+        self.append_note(f"Reprise de la conversation {cid[:12]}…")
+        recap = (
+            list(preview)
+            if preview is not None
+            else load_conversation_preview(self.adapter.name, cid, self.cwd)
+        )
+        if recap:
+            self._recent_turns = list(recap)[-6:]
+            self.append_resume_recap(cid, recap)
+        if title_hint and title_hint.strip():
+            self._conv_title = title_hint.strip()
         await self.transport.restart_with_options(resume_id=cid, continue_session=False)
         if self.transport.is_running:
             self.state = AgentState.IDLE
@@ -449,6 +532,8 @@ class AgentSession:
         self._set_state(AgentState.THINKING, "")
         self._log_chat_status(AgentState.THINKING)
         self._emit("thinking")
+        self._turn_count += 1
+        self._record_turn("user", stripped)
 
         try:
             await self.transport.send_user_input(text)
@@ -527,6 +612,7 @@ class AgentSession:
     def _flush_delta_buf(self) -> None:
         if self.delta_buf.strip():
             self._append_row(render_assistant_markdown(self.delta_buf))
+            self._record_turn("assistant", self.delta_buf)
         if self.delta_buf:
             self.delta_buf = ""
             self._emit("preview")
@@ -559,6 +645,7 @@ class AgentSession:
                     details = f"{details} mode={event.permission_mode}".strip()
                 suffix = f" ({details})" if details else ""
                 self.append_note(f"Session {short_sid} ready{suffix}")
+            self._sync_conversation_index()
             self._emit("state")
             return
 
@@ -628,6 +715,7 @@ class AgentSession:
             self._log_chat_status(AgentState.RESPONDING)
             if event.text.strip():
                 self._append_row(render_assistant_markdown(event.text))
+                self._record_turn("assistant", event.text)
             return
 
         if isinstance(event, ToolCallEvent):
@@ -712,6 +800,7 @@ class AgentSession:
             self._flush_delta_buf()
             if event.fallback_text and event.fallback_text.strip():
                 self._append_row(render_assistant_markdown(event.fallback_text))
+                self._record_turn("assistant", event.fallback_text)
 
             if event.context_tokens is not None:
                 self.context_tokens = event.context_tokens
