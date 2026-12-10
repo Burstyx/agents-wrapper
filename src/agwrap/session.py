@@ -12,7 +12,12 @@ from typing import Any, Callable
 from rich.console import RenderableType
 from rich.text import Text
 
-from agwrap.adapters import AgentAdapter, AgentCommand
+from agwrap.adapters import (
+    AgentAdapter,
+    AgentCommand,
+    get_permission_mode_info,
+    resolve_permission_mode,
+)
 from agwrap.events import (
     ActivityEvent,
     AgentEvent,
@@ -296,16 +301,29 @@ class AgentSession:
 
     async def switch_permission_mode(self, mode: str) -> None:
         raw = mode.strip()
+        current = self.permission_mode or self.adapter.default_permission_mode
         if not raw:
+            cur_info = get_permission_mode_info(current)
+            self.append_note(f"Mode actif : {cur_info.icon} {cur_info.label} ({current})")
+            return
+        target = resolve_permission_mode(self.adapter, raw)
+        if target is None:
+            valid = ", ".join(self.adapter.permission_modes)
             self.append_note(
-                f"Mode actif : {self.permission_mode or self.adapter.default_permission_mode}"
+                f"Mode inconnu «{raw}». Modes valides : {valid}",
+                error=True,
             )
             return
-        target = normalize_agy_mode(raw) or raw if self.adapter.name == "agy" else raw
+        info = get_permission_mode_info(target)
+        if target == current and self.transport.is_running:
+            self.append_note(f"Mode déjà actif : {info.icon} {info.label} ({target})")
+            return
         self.permission_mode = target
         ok = await self.transport.set_permission_mode(target)
         if not ok:
-            self.append_note(f"Mode réglé sur {target} (actif au prochain démarrage).")
+            self.append_note(
+                f"Mode réglé sur {info.icon} {info.label} ({target}) — actif au prochain démarrage."
+            )
         self._emit("state")
 
     async def resume_conversation(self, conversation_id: str) -> None:
@@ -534,12 +552,13 @@ class AgentSession:
                 self.permission_mode = event.permission_mode
             if event.slash_commands:
                 self._merge_dynamic_commands(event.slash_commands)
-            short_sid = event.session_id[:8] if event.session_id else "active"
-            details = f"model={self.model}" if self.model else ""
-            if event.permission_mode:
-                details = f"{details} mode={event.permission_mode}".strip()
-            suffix = f" ({details})" if details else ""
-            self.append_note(f"Session {short_sid} ready{suffix}")
+            if not event.silent:
+                short_sid = event.session_id[:8] if event.session_id else "active"
+                details = f"model={self.model}" if self.model else ""
+                if event.permission_mode:
+                    details = f"{details} mode={event.permission_mode}".strip()
+                suffix = f" ({details})" if details else ""
+                self.append_note(f"Session {short_sid} ready{suffix}")
             self._emit("state")
             return
 
@@ -552,8 +571,19 @@ class AgentSession:
 
         if isinstance(event, ControlAckEvent):
             if event.ok:
-                label = f"{event.subtype} → {event.value}" if event.value else f"{event.subtype} OK"
-                self.append_note(label)
+                if event.subtype == "set_permission_mode" and event.value:
+                    self.permission_mode = event.value
+                    info = get_permission_mode_info(event.value)
+                    row = Text()
+                    row.append("  ◈ Mode → ", style="#71717a")
+                    label_style = info.style if info.style.startswith("bold") else f"bold {info.style}"
+                    row.append(f"{info.icon} {info.label}", style=label_style)
+                    row.append(f" ({info.slug})", style="#71717a")
+                    row.append(f" · {info.description}", style="#a1a1aa")
+                    self._append_row(row)
+                else:
+                    label = f"{event.subtype} → {event.value}" if event.value else f"{event.subtype} OK"
+                    self.append_note(label)
             else:
                 self.append_note(f"{event.subtype} failed: {event.error or 'unknown error'}", error=True)
             self._emit("state")

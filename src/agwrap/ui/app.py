@@ -37,6 +37,7 @@ from agwrap.ui.widgets import (
     DiffExplorerPane,
     FileChangeItem,
     PermissionModal,
+    PermissionModeModal,
     SessionsModal,
     StatusBanner,
     ThinkingPanel,
@@ -111,7 +112,7 @@ class AgWrapCommandProvider(Provider):
             ("Session: Open Sessions Modal", "View & switch parallel sessions (Ctrl+S)", app.action_open_sessions),
             ("Session: New Parallel Session", "Open Agent Launcher for Claude / agy (Ctrl+N)", app.action_new_session),
             ("Session: Close Active Session", "Stop and close the active session", app.action_close_session),
-            ("Agent: Cycle Permission Mode", "Cycle execution/permission mode (Shift+Tab)", app.action_cycle_permission_mode),
+            ("Agent: Select Execution Mode", "Choose execution/permission mode (Shift+Tab)", app.action_open_mode_picker),
             ("View: Inspect Tool Outputs", "Open full tool outputs modal (Ctrl+O)", app.action_open_tools),
             ("Agent: Show Usage & Quotas", "Display visual quota & context usage card (:usage)", lambda: app.run_worker(app._show_usage_card(), exclusive=False)),
             ("View: Toggle Diff Drawer", "Expand or collapse right Diff drawer (Ctrl+D)", app.action_toggle_diff),
@@ -172,7 +173,7 @@ class AgWrapApp(App[None]):
     BINDINGS = [
         Binding("ctrl+s", "open_sessions", "Sessions", priority=True),
         Binding("ctrl+n", "new_session", "New", priority=True),
-        Binding("shift+tab", "cycle_permission_mode", "Mode", priority=True),
+        Binding("shift+tab", "open_mode_picker", "Mode", priority=True),
         Binding("ctrl+o", "open_tools", "Tools", priority=True),
         Binding("ctrl+d", "toggle_diff", "Diff", priority=True),
         Binding("ctrl+t", "toggle_thinking", "Thought", priority=True),
@@ -925,7 +926,9 @@ class AgWrapApp(App[None]):
             return
 
         inp.record_history(raw)
-        if raw.startswith(":") and "\n" not in raw:
+        if raw.lower() == "/mode":
+            self.action_open_mode_picker()
+        elif raw.startswith(":") and "\n" not in raw:
             await self._dispatch_wrapper_command(raw)
         else:
             self.send_to_agent(raw)
@@ -1004,7 +1007,7 @@ class AgWrapApp(App[None]):
                 if arg:
                     await self.active_session.switch_permission_mode(arg)
                 else:
-                    self.action_cycle_permission_mode()
+                    self.action_open_mode_picker()
         elif cmd == ":resume":
             if not arg:
                 self._write_wrapper_note("Usage: :resume <session-id>", error=True)
@@ -1204,17 +1207,27 @@ class AgWrapApp(App[None]):
 
         self.push_screen(ToolOutputsModal(records), _on_close)
 
-    def action_cycle_permission_mode(self) -> None:
+    def action_open_mode_picker(self) -> None:
+        if isinstance(self.screen, PermissionModeModal):
+            self.screen.action_next_mode()
+            return
+        if len(self.screen_stack) > 1:
+            return
         sess = self.active_session
         if sess is None:
             return
-        modes = sess.adapter.permission_modes or ("default",)
         current = sess.permission_mode or sess.adapter.default_permission_mode
-        if current in modes:
-            nxt = modes[(modes.index(current) + 1) % len(modes)]
-        else:
-            nxt = modes[0]
-        self.run_worker(sess.switch_permission_mode(nxt), exclusive=False)
+
+        def _on_choice(chosen: str | None) -> None:
+            if chosen is not None:
+                self.run_worker(sess.switch_permission_mode(chosen), exclusive=False)
+            if not self._unmounting:
+                self.query_one("#command-input", CommandInput).focus()
+
+        self.push_screen(PermissionModeModal(sess.adapter, current), _on_choice)
+
+    def action_cycle_permission_mode(self) -> None:
+        self.action_open_mode_picker()
 
     def action_handle_escape(self) -> None:
         if self._diff_focused():

@@ -553,7 +553,9 @@ class NDJSONTransport(AgentTransport, ABC):
         except OSError:
             pass
 
-    async def stop(self, timeout: float = 2.0) -> None:
+    async def stop(self, timeout: float = 2.0, *, suppress_exit: bool = False) -> None:
+        if suppress_exit:
+            self._exit_notified = True
         for task in list(self._sidecar_tasks):
             task.cancel()
         if self._sidecar_tasks:
@@ -615,8 +617,10 @@ class NDJSONTransport(AgentTransport, ABC):
             self._exit_notified = True
             self._on_exit(code)
 
-    async def restart(self, rows: int = 36, cols: int = 100) -> None:
-        await self.stop()
+    async def restart(
+        self, rows: int = 36, cols: int = 100, *, suppress_exit: bool = False
+    ) -> None:
+        await self.stop(suppress_exit=suppress_exit)
         await self.start(rows=rows, cols=cols)
 
     async def restart_with_options(
@@ -635,7 +639,7 @@ class NDJSONTransport(AgentTransport, ABC):
             self._resume_id = resume_id
         if continue_session is not None:
             self._continue_session = continue_session
-        await self.restart()
+        await self.restart(suppress_exit=True)
 
 
 class ClaudeStreamTransport(NDJSONTransport):
@@ -838,8 +842,15 @@ class ClaudeStreamTransport(NDJSONTransport):
                     )
                 )
             elif subtype == "status":
-                status_val = str(obj.get("status") or "Working...")
-                self._on_event(ActivityEvent("thinking", status_val))
+                pm = obj.get("permissionMode")
+                if isinstance(pm, str) and pm:
+                    prev_pm = self._permission_mode
+                    self._permission_mode = pm
+                    if prev_pm != pm:
+                        self._on_event(ControlAckEvent("set_permission_mode", ok=True, value=pm))
+                raw_status = obj.get("status")
+                if isinstance(raw_status, str) and raw_status.strip():
+                    self._on_event(ActivityEvent("thinking", raw_status.strip()))
             return
 
         if msg_type == "stream_event":
@@ -1070,6 +1081,8 @@ class AgyStreamTransport(NDJSONTransport):
         self._base_cmd = _derive_agy_base_cmd(self.cmd)
         self._emitted_tool_steps: set[int] = set()
         self._rendered_any_text_in_turn = False
+        self._turn_active: bool = False
+        self._silent_reinit: bool = False
 
     @property
     def transport_name(self) -> str:
@@ -1090,6 +1103,7 @@ class AgyStreamTransport(NDJSONTransport):
         self._model = model
         if self.is_running:
             rid = self._session_id
+            self._silent_reinit = True
             await self.restart_with_options(
                 model=model,
                 resume_id=rid,
@@ -1103,6 +1117,7 @@ class AgyStreamTransport(NDJSONTransport):
         self._permission_mode = norm
         if self.is_running:
             rid = self._session_id
+            self._silent_reinit = True
             await self.restart_with_options(
                 permission_mode=norm,
                 resume_id=rid,
@@ -1141,6 +1156,7 @@ class AgyStreamTransport(NDJSONTransport):
             return
 
         self._rendered_any_text_in_turn = False
+        self._turn_active = True
         await self._write_json(
             {
                 "event": "user",
@@ -1257,19 +1273,27 @@ class AgyStreamTransport(NDJSONTransport):
         if ev_name == "init":
             cid = str(obj.get("conversation_id") or "")
             init = obj.get("init") or {}
+            silent = self._silent_reinit
+            self._silent_reinit = False
+            self._turn_active = False
             self._session_id = cid
-            if init.get("model"):
+            if init.get("model") and not (silent and self._model):
                 self._model = str(init["model"])
-            if init.get("permission_mode"):
+            if init.get("permission_mode") and not (silent and self._permission_mode):
                 self._permission_mode = str(init["permission_mode"])
             self._emitted_tool_steps.clear()
             self._rendered_any_text_in_turn = False
             self._on_event(
                 SessionInitEvent(
                     session_id=cid,
-                    model=init.get("model"),
-                    permission_mode=init.get("permission_mode"),
+                    model=self._model if silent and self._model else init.get("model"),
+                    permission_mode=(
+                        self._permission_mode
+                        if silent and self._permission_mode
+                        else init.get("permission_mode")
+                    ),
                     tools=list(init.get("tools") or []),
+                    silent=silent,
                 )
             )
             return
@@ -1281,6 +1305,8 @@ class AgyStreamTransport(NDJSONTransport):
             step_idx = su.get("step_index", -1)
 
             self._emit_agy_context(su.get("usage"))
+            if not self._turn_active:
+                return
 
             if step_type == "user_input":
                 self._on_event(ActivityEvent("thinking", "Reasoning..."))
@@ -1358,6 +1384,7 @@ class AgyStreamTransport(NDJSONTransport):
             )
             self._rendered_any_text_in_turn = False
             self._emitted_tool_steps.clear()
+            self._turn_active = False
             self._on_event(
                 TurnResultEvent(
                     status=status,

@@ -175,3 +175,147 @@ def resolve_adapter(
             f"Unknown adapter '{chosen_name}'. Available: {', '.join(ADAPTERS)}"
         )
     return adapter, list(adapter.default_cmd)
+
+
+@dataclass(frozen=True)
+class PermissionModeInfo:
+    """Human-friendly metadata for an agent execution/permission mode."""
+
+    slug: str
+    label: str
+    badge: str
+    icon: str
+    description: str
+    style: str = "#a1a1aa"
+    dangerous: bool = False
+
+
+PERMISSION_MODE_CATALOG: dict[str, PermissionModeInfo] = {
+    "default": PermissionModeInfo(
+        slug="default",
+        label="Demander",
+        badge="ask",
+        icon="○",
+        style="#a1a1aa",
+        description="Demande confirmation avant chaque édition de fichier ou commande",
+    ),
+    "acceptEdits": PermissionModeInfo(
+        slug="acceptEdits",
+        label="Édition auto",
+        badge="auto-edit",
+        icon="✎",
+        style="#4ade80",
+        description="Édite les fichiers automatiquement, confirme les commandes",
+    ),
+    "accept-edits": PermissionModeInfo(
+        slug="accept-edits",
+        label="Édition auto",
+        badge="auto-edit",
+        icon="✎",
+        style="#4ade80",
+        description="Édite les fichiers automatiquement, confirme les commandes",
+    ),
+    "plan": PermissionModeInfo(
+        slug="plan",
+        label="Planification",
+        badge="plan",
+        icon="◎",
+        style="#93c5fd",
+        description="Lecture seule : analyse le code et propose un plan sans modifier",
+    ),
+    "auto": PermissionModeInfo(
+        slug="auto",
+        label="Autonome",
+        badge="auto",
+        icon="✦",
+        style="#e4e4e7",
+        description="Exécute librement avec les garde-fous automatiques de l'agent",
+    ),
+    "bypassPermissions": PermissionModeInfo(
+        slug="bypassPermissions",
+        label="Sans restrictions",
+        badge="bypass",
+        icon="⚡",
+        style="bold #fbbf24",
+        dangerous=True,
+        description="Aucune confirmation — accès complet aux fichiers et commandes",
+    ),
+}
+
+_CATALOG_BY_LOWER: dict[str, PermissionModeInfo] = {
+    k.lower(): v for k, v in PERMISSION_MODE_CATALOG.items()
+}
+
+_MODE_ALIAS_CANDIDATES: dict[str, tuple[str, ...]] = {
+    "ask": ("default",),
+    "demander": ("default",),
+    "default": ("default",),
+    "edit": ("accept-edits", "acceptEdits"),
+    "edits": ("accept-edits", "acceptEdits"),
+    "auto-edit": ("accept-edits", "acceptEdits"),
+    "autoedit": ("accept-edits", "acceptEdits"),
+    "edition": ("accept-edits", "acceptEdits"),
+    "édition": ("accept-edits", "acceptEdits"),
+    "edition-auto": ("accept-edits", "acceptEdits"),
+    "accept-edits": ("accept-edits", "acceptEdits"),
+    "acceptedits": ("acceptEdits", "accept-edits"),
+    "plan": ("plan",),
+    "planification": ("plan",),
+    "auto": ("auto",),
+    "autonome": ("auto",),
+    "bypass": ("bypassPermissions",),
+    "yolo": ("bypassPermissions",),
+    "sans-restrictions": ("bypassPermissions",),
+    "bypasspermissions": ("bypassPermissions",),
+}
+
+
+def get_permission_mode_info(mode: str | None) -> PermissionModeInfo:
+    """Return friendly metadata for a permission mode slug."""
+    m = (mode or "").strip() or "default"
+    if m in PERMISSION_MODE_CATALOG:
+        return PERMISSION_MODE_CATALOG[m]
+    lower_hit = _CATALOG_BY_LOWER.get(m.lower())
+    if lower_hit is not None:
+        return PermissionModeInfo(
+            slug=m,
+            label=lower_hit.label,
+            badge=lower_hit.badge,
+            icon=lower_hit.icon,
+            description=lower_hit.description,
+            style=lower_hit.style,
+            dangerous=lower_hit.dangerous,
+        )
+    return PermissionModeInfo(
+        slug=m,
+        label=m,
+        badge=m,
+        icon="◈",
+        description="Mode personnalisé",
+    )
+
+
+def resolve_permission_mode(adapter: AgentAdapter, query: str) -> str | None:
+    """Resolve a 1-based index, slug, or friendly alias against adapter.permission_modes."""
+    q = query.strip()
+    if not q:
+        return None
+    modes = adapter.permission_modes or ()
+    if q.isdigit():
+        idx = int(q)
+        if 1 <= idx <= len(modes):
+            return modes[idx - 1]
+        return None
+    q_low = q.lower()
+    for m in modes:
+        if m.lower() == q_low:
+            return m
+    norm_key = q_low.replace("_", "-").replace(" ", "-")
+    for key in (q_low, norm_key):
+        candidates = _MODE_ALIAS_CANDIDATES.get(key)
+        if candidates:
+            for cand in candidates:
+                if cand in modes:
+                    return cand
+    return None
+

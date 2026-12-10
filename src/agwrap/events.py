@@ -13,6 +13,7 @@ class SessionInitEvent:
     permission_mode: str | None = None
     tools: list[str] = field(default_factory=list)
     slash_commands: list[str] = field(default_factory=list)
+    silent: bool = False
 
 
 @dataclass(frozen=True)

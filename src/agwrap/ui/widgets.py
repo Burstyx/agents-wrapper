@@ -15,7 +15,12 @@ from textual.screen import ModalScreen
 from textual.timer import Timer
 from textual.widgets import Input, Label, ListItem, ListView, RichLog, Static, TextArea
 
-from agwrap.adapters import ADAPTERS, AgentAdapter, detect_installed_adapters
+from agwrap.adapters import (
+    ADAPTERS,
+    AgentAdapter,
+    detect_installed_adapters,
+    get_permission_mode_info,
+)
 from agwrap.events import AskUserQuestionEvent, PermissionRequestEvent
 from agwrap.files import append_prompt_history, load_prompt_history
 from agwrap.git_diff import FileChange, RepoState
@@ -80,13 +85,9 @@ class StatusBanner(Static):
             left.append("○ stopped", style="#71717a")
 
         if permission_mode:
+            info = get_permission_mode_info(permission_mode)
             left.append(" ", style="")
-            if permission_mode == "bypassPermissions":
-                left.append("[bypass]", style="bold #fbbf24")
-            elif permission_mode == "plan":
-                left.append("[plan]", style="bold #d4d4d8")
-            else:
-                left.append(f"[{permission_mode}]", style="#71717a")
+            left.append(f"[{info.icon} {info.badge}]", style=info.style)
 
         if model:
             left.append(" · ", style="#3f3f46")
@@ -676,11 +677,13 @@ class AgentLauncherModal(ModalScreen[dict | None]):
 
     def _refresh_config_line(self) -> None:
         mode = self._current_mode()
+        info = get_permission_mode_info(mode)
         model_val = self.query_one("#launcher-model", Input).value.strip() or "default"
         resume_val = self.query_one("#launcher-resume", Input).value.strip()
         cfg = Text()
         cfg.append("Mode: ", style="#71717a")
-        cfg.append(mode, style="bold #fbbf24" if mode == "bypassPermissions" else "bold #e4e4e7")
+        mode_style = info.style if info.style.startswith("bold") else f"bold {info.style}"
+        cfg.append(f"{info.icon} {info.label} ({mode})", style=mode_style)
         cfg.append("   ·   Model: ", style="#71717a")
         cfg.append(model_val, style="bold #e4e4e7")
         if resume_val:
@@ -771,6 +774,105 @@ class AgentLauncherModal(ModalScreen[dict | None]):
                 inp.remove_class("visible")
                 self.query_one("#launcher-list", ListView).focus()
                 return
+        self.dismiss(None)
+
+
+class PermissionModeItem(ListItem):
+    """Selectable execution/permission mode row inside PermissionModeModal."""
+
+    def __init__(self, idx: int, mode_slug: str, is_active: bool) -> None:
+        self.mode_slug = mode_slug
+        info = get_permission_mode_info(mode_slug)
+        txt = Text(no_wrap=True)
+        if is_active:
+            txt.append("● ", style="bold #4ade80")
+        else:
+            txt.append("○ ", style="#52525b")
+        txt.append(f"{idx} ", style="bold #71717a")
+        label_style = info.style if info.style.startswith("bold") else f"bold {info.style}"
+        txt.append(f"{info.icon} {info.label}", style=label_style)
+        txt.append(f" ({info.slug})", style="#71717a")
+        if is_active:
+            txt.append("  [ACTIF]", style="bold #4ade80")
+        if info.dangerous:
+            txt.append("  ⚠", style="bold #fbbf24")
+        txt.append(f"\n    {info.description}", style="#a1a1aa")
+        super().__init__(Static(txt, markup=False))
+
+
+class PermissionModeModal(ModalScreen[str | None]):
+    """100% keyboard-first modal selector for execution/permission modes."""
+
+    BINDINGS = [
+        Binding("j", "cursor_down", "Down", show=False),
+        Binding("k", "cursor_up", "Up", show=False),
+        Binding("shift+tab", "next_mode", "Next mode", show=False),
+        Binding("1", "pick_index(0)", "1", show=False),
+        Binding("2", "pick_index(1)", "2", show=False),
+        Binding("3", "pick_index(2)", "3", show=False),
+        Binding("4", "pick_index(3)", "4", show=False),
+        Binding("5", "pick_index(4)", "5", show=False),
+        Binding("escape", "cancel", "Cancel", show=False),
+    ]
+
+    def __init__(self, adapter: AgentAdapter, current_mode: str | None) -> None:
+        super().__init__()
+        self._adapter = adapter
+        self._modes: tuple[str, ...] = adapter.permission_modes or ("default",)
+        self._current_mode = current_mode or adapter.default_permission_mode
+
+    def compose(self):
+        with Vertical(id="mode-dialog"):
+            yield Static(
+                f"◈ Mode d'exécution · {self._adapter.display_name}",
+                id="mode-title",
+                markup=False,
+            )
+            yield Static(
+                "Choisis le niveau d'autonomie de l'agent (aucune action lancée tant que tu ne valides pas)",
+                id="mode-subtitle",
+                markup=False,
+            )
+            yield ListView(id="mode-list")
+            yield Static(
+                "↑↓/jk naviguer · Shift+Tab suivant · 1-5 choix direct · Entrée valider · Échap annuler",
+                classes="modal-hints",
+                markup=False,
+            )
+
+    async def on_mount(self) -> None:
+        lv = self.query_one("#mode-list", ListView)
+        active_idx = 0
+        for idx, mode_slug in enumerate(self._modes):
+            is_active = mode_slug == self._current_mode
+            if is_active:
+                active_idx = idx
+            await lv.append(PermissionModeItem(idx + 1, mode_slug, is_active))
+        lv.index = active_idx
+        lv.focus()
+
+    def on_list_view_selected(self, event: ListView.Selected) -> None:
+        if isinstance(event.item, PermissionModeItem):
+            self.dismiss(event.item.mode_slug)
+
+    def action_cursor_down(self) -> None:
+        self.query_one("#mode-list", ListView).action_cursor_down()
+
+    def action_cursor_up(self) -> None:
+        self.query_one("#mode-list", ListView).action_cursor_up()
+
+    def action_next_mode(self) -> None:
+        lv = self.query_one("#mode-list", ListView)
+        if not self._modes:
+            return
+        cur = 0 if lv.index is None else lv.index
+        lv.index = (cur + 1) % len(self._modes)
+
+    def action_pick_index(self, idx: int) -> None:
+        if 0 <= idx < len(self._modes):
+            self.dismiss(self._modes[idx])
+
+    def action_cancel(self) -> None:
         self.dismiss(None)
 
 

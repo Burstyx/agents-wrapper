@@ -42,6 +42,7 @@ from agwrap.ui.widgets import (
     FileChangeItem,
     LauncherItem,
     PermissionModal,
+    PermissionModeModal,
     SessionModalItem,
     SessionsModal,
     StatusBanner,
@@ -300,6 +301,13 @@ while True:
                 "response": {{"ok": True}},
             }},
         }})
+        if sub == "set_permission_mode":
+            emit({{
+                "type": "system",
+                "subtype": "status",
+                "status": None,
+                "permissionMode": req.get("mode"),
+            }})
         if sub == "interrupt":
             emit({{
                 "type": "result",
@@ -476,12 +484,38 @@ while True:
         await pilot.press("escape")
         await _wait_until(lambda: not isinstance(app.screen, ToolOutputsModal), timeout=4.0)
 
-        # Shift+Tab cycles permission mode via control_request without killing process
+        # Shift+Tab opens PermissionModeModal; selecting acceptEdits keeps session IDLE (never triggers thinking)
         await pilot.press("shift+tab")
-        await _wait_until(lambda: "set_permission_mode → acceptEdits" in _stream_text(stream), timeout=4.0)
+        await _wait_until(lambda: isinstance(app.screen, PermissionModeModal), timeout=4.0)
+        assert len(app.screen.query("Button")) == 0
+        await pilot.press("shift+tab")
+        await pilot.pause()
+        await pilot.press("enter")
+        await _wait_until(
+            lambda: not isinstance(app.screen, PermissionModeModal)
+            and "Édition auto" in _stream_text(stream)
+            and "acceptEdits" in _stream_text(stream),
+            timeout=4.0,
+        )
         assert app.active_session.permission_mode == "acceptEdits"
+        assert app.active_session.state == AgentState.IDLE
+        assert not app.query_one("#turn-status", TurnStatusLine).has_class("visible")
+        assert "Working..." not in _stream_text(stream)
+
+        # :mode plan alias works cleanly and stays IDLE
+        cmd_input.focus()
+        cmd_input.value = ":mode plan"
+        await pilot.press("enter")
+        await _wait_until(
+            lambda: "Planification" in _stream_text(stream)
+            and app.active_session.permission_mode == "plan",
+            timeout=4.0,
+        )
+        assert app.active_session.state == AgentState.IDLE
+        assert not app.query_one("#turn-status", TurnStatusLine).has_class("visible")
 
         # /model opus sends set_model control_request
+        cmd_input.focus()
         cmd_input.value = "/model opus"
         await pilot.press("enter")
         await _wait_until(lambda: "set_model → opus" in _stream_text(stream), timeout=4.0)
@@ -552,15 +586,26 @@ def emit(obj):
     sys.stdout.write(json.dumps(obj) + "\\n")
     sys.stdout.flush()
 
+perm_mode = args[args.index("--mode") + 1] if "--mode" in args and args.index("--mode") + 1 < len(args) else "auto"
 emit({{
     "event": "init",
     "conversation_id": "aaaa1111-bbbb-2222-cccc-333333333333",
     "init": {{
         "cwd": str(Path.cwd()),
         "tools": ["run_command", "write_to_file"],
-        "permission_mode": "auto",
+        "permission_mode": perm_mode,
     }},
 }})
+if "--conversation" in args:
+    emit({{
+        "event": "step_update",
+        "step_update": {{
+            "conversation_id": "aaaa1111-bbbb-2222-cccc-333333333333",
+            "step_index": 0,
+            "state": "DONE",
+            "step_type": "user_input",
+        }},
+    }})
 
 for line in sys.stdin:
     line = line.strip()
@@ -732,10 +777,19 @@ for line in sys.stdin:
             timeout=4.0,
         )
         await pilot.press("shift+tab")
+        await _wait_until(lambda: isinstance(app.screen, PermissionModeModal), timeout=4.0)
+        assert len(app.screen.query("Button")) == 0
+        await pilot.press("2")
         await _wait_until(
-            lambda: "set_permission_mode → accept-edits" in _stream_text(stream),
+            lambda: not isinstance(app.screen, PermissionModeModal)
+            and "Édition auto" in _stream_text(stream)
+            and "accept-edits" in _stream_text(stream),
             timeout=4.0,
         )
+        assert app.active_session.permission_mode == "accept-edits"
+        assert app.active_session.state == AgentState.IDLE
+        assert not app.query_one("#turn-status", TurnStatusLine).has_class("visible")
+        assert "Agent exited with code 0" not in _stream_text(stream)
 
         launches = [json.loads(ln) for ln in launch_log.read_text(encoding="utf-8").splitlines()]
         assert len(launches) == 3
