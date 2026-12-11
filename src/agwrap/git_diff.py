@@ -223,35 +223,25 @@ def _parse_numstat(output: str) -> dict[str, tuple[int, int]]:
 
 def _count_untracked_lines(file_path: Path, max_lines: int = 500) -> int:
     try:
-        raw = file_path.read_bytes()
+        with file_path.open("rb") as fh:
+            raw = fh.read(65536)
     except OSError:
         return 0
-    if b"\x00" in raw[:4096]:
+    if not raw or b"\x00" in raw[:4096]:
         return 0
-    text = raw.decode("utf-8", errors="replace")
-    count = len(text.splitlines())
+    count = raw.count(b"\n")
+    if not raw.endswith(b"\n"):
+        count += 1
     return min(count, max_lines)
 
 
-async def get_repo_state(cwd: Path) -> RepoState:
-    """Inspect current Git repository branch, changed files, and stats."""
-    rc, top_out, _ = await _run_git(cwd, "rev-parse", "--show-toplevel")
-    if rc != 0 or not top_out.strip():
-        return RepoState(is_git_repo=False, root=None, branch="no-git", files=[], fingerprint="no-git")
-
-    root = Path(top_out.strip())
-    b_rc, b_out, _ = await _run_git(root, "branch", "--show-current")
-    branch = b_out.strip() if b_rc == 0 else ""
-    if not branch:
-        h_rc, _, _ = await _run_git(root, "rev-parse", "--verify", "HEAD")
-        branch = "HEAD (detached)" if h_rc == 0 else "HEAD (unborn)"
-
-    s_rc, status_out, _ = await _run_git(root, "status", "--porcelain=v1", "-uall")
-    if s_rc != 0:
-        return RepoState(is_git_repo=True, root=root, branch=branch, files=[], fingerprint=branch)
-
-    _, unstaged_ns, _ = await _run_git(root, "diff", "--numstat")
-    _, staged_ns, _ = await _run_git(root, "diff", "--cached", "--numstat")
+def _build_repo_state_sync(
+    root: Path,
+    branch: str,
+    status_out: str,
+    unstaged_ns: str,
+    staged_ns: str,
+) -> RepoState:
     unstaged_stats = _parse_numstat(unstaged_ns)
     staged_stats = _parse_numstat(staged_ns)
 
@@ -263,6 +253,7 @@ async def get_repo_state(cwd: Path) -> RepoState:
     fp_hasher.update(unstaged_ns.encode("utf-8"))
     fp_hasher.update(staged_ns.encode("utf-8"))
 
+    untracked_counted = 0
     for line in status_out.splitlines():
         if len(line) < 4:
             continue
@@ -279,9 +270,21 @@ async def get_repo_state(cwd: Path) -> RepoState:
         staged = not untracked and x not in (" ", "?")
         unstaged = not untracked and y not in (" ", "?")
 
+        full = root / rel_path
+        try:
+            st = full.stat()
+            fp_hasher.update(f"{rel_path}:{st.st_mtime_ns}:{st.st_size}".encode("utf-8"))
+        except OSError:
+            st = None
+            fp_hasher.update(f"{rel_path}:missing".encode("utf-8"))
+
         if untracked:
             status_code = "?"
-            adds = _count_untracked_lines(root / rel_path)
+            if untracked_counted < 200 and st is not None and st.st_size <= 1_048_576:
+                adds = _count_untracked_lines(full)
+                untracked_counted += 1
+            else:
+                adds = 0
             dels = 0
         else:
             status_code = y if y != " " else x
@@ -289,13 +292,6 @@ async def get_repo_state(cwd: Path) -> RepoState:
             s_add, s_del = staged_stats.get(rel_path, (0, 0))
             adds = u_add + s_add
             dels = u_del + s_del
-
-        full = root / rel_path
-        try:
-            st = full.stat()
-            fp_hasher.update(f"{rel_path}:{st.st_mtime_ns}:{st.st_size}".encode("utf-8"))
-        except OSError:
-            fp_hasher.update(f"{rel_path}:missing".encode("utf-8"))
 
         files.append(
             FileChange(
@@ -318,6 +314,45 @@ async def get_repo_state(cwd: Path) -> RepoState:
     )
 
 
+async def get_repo_state(cwd: Path) -> RepoState:
+    """Inspect current Git repository branch, changed files, and stats."""
+    rc, top_out, _ = await _run_git(cwd, "rev-parse", "--show-toplevel")
+    if rc != 0 or not top_out.strip():
+        return RepoState(is_git_repo=False, root=None, branch="no-git", files=[], fingerprint="no-git")
+
+    root = Path(top_out.strip())
+    b_rc, b_out, _ = await _run_git(root, "branch", "--show-current")
+    branch = b_out.strip() if b_rc == 0 else ""
+    if not branch:
+        h_rc, _, _ = await _run_git(root, "rev-parse", "--verify", "HEAD")
+        branch = "HEAD (detached)" if h_rc == 0 else "HEAD (unborn)"
+
+    s_rc, status_out, _ = await _run_git(root, "status", "--porcelain=v1", "-uall")
+    if s_rc != 0:
+        return RepoState(is_git_repo=True, root=root, branch=branch, files=[], fingerprint=branch)
+
+    _, unstaged_ns, _ = await _run_git(root, "diff", "--numstat")
+    _, staged_ns, _ = await _run_git(root, "diff", "--cached", "--numstat")
+
+    return await asyncio.to_thread(
+        _build_repo_state_sync,
+        root,
+        branch,
+        status_out,
+        unstaged_ns,
+        staged_ns,
+    )
+
+
+def _truncate_diff_text(text: str, max_lines: int = 2500) -> str:
+    lines = text.splitlines()
+    if len(lines) <= max_lines:
+        return text
+    kept = lines[:max_lines]
+    kept.append(f"... ({len(lines) - max_lines} more diff lines truncated for performance)")
+    return "\n".join(kept)
+
+
 async def get_file_diff(cwd: Path, change: FileChange) -> tuple[str, list[DiffHunk]]:
     """Build unified diff text and parsed hunks for a changed file."""
     rc, top_out, _ = await _run_git(cwd, "rev-parse", "--show-toplevel")
@@ -326,7 +361,8 @@ async def get_file_diff(cwd: Path, change: FileChange) -> tuple[str, list[DiffHu
     if change.untracked:
         target = root / change.path
         try:
-            raw = target.read_bytes()
+            with target.open("rb") as fh:
+                raw = fh.read(262_144)
         except OSError as exc:
             msg = f"Cannot read {change.path}: {exc}"
             return msg, []
@@ -376,7 +412,7 @@ async def get_file_diff(cwd: Path, change: FileChange) -> tuple[str, list[DiffHu
     if not sections:
         return f"No textual diff available for {change.path}.", []
 
-    combined = "\n\n".join(sections)
+    combined = _truncate_diff_text("\n\n".join(sections))
     default_section = "staged" if (change.staged and not change.unstaged) else "unstaged"
     return combined, parse_hunks(combined, default_section=default_section)
 

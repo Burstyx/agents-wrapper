@@ -325,6 +325,10 @@ class AgWrapApp(App[None]):
         self._refresh_in_flight: bool = False
         self._refresh_pending: bool = False
         self._diff_render_seq: int = 0
+        self._diff_dirty: bool = False
+        self._last_file_list_sig: tuple = ()
+        self._last_selected_change_sig: tuple | None = None
+        self._workspace_files_ts: float = 0.0
         self._pending_mark_done_sessions: set[str] = set()
         self._unmounting: bool = False
         self._matching_commands: list[AgentCommand] = []
@@ -409,7 +413,7 @@ class AgWrapApp(App[None]):
         self._apply_diff_state(open=False, fullscreen=False)
         await self.refresh_git_state(force=True)
         self._workspace_files = await list_workspace_files(self._active_cwd())
-        self._poll_timer = self.set_interval(1.5, self._periodic_git_poll)
+        self._poll_timer = self.set_interval(3.0, self._periodic_git_poll)
 
         if self._initial_adapter is not None and not self._open_launcher:
             await self.create_session(
@@ -1006,8 +1010,15 @@ class AgWrapApp(App[None]):
 
             self._update_banner()
             if changed:
-                await self._render_file_list()
-                self._workspace_files = await list_workspace_files(active_cwd)
+                if self._diff_open or not has_files:
+                    self._diff_dirty = False
+                    await self._render_file_list()
+                else:
+                    self._diff_dirty = True
+                now_mono = time.monotonic()
+                if force or (now_mono - self._workspace_files_ts >= 15.0):
+                    self._workspace_files = await list_workspace_files(active_cwd)
+                    self._workspace_files_ts = time.monotonic()
         finally:
             self._refresh_in_flight = False
             if self._refresh_pending and not self._unmounting:
@@ -1035,37 +1046,73 @@ class AgWrapApp(App[None]):
             target_path = files[0].path if files else None
         self._selected_path = target_path
 
-        with file_list.prevent(ListView.Highlighted):
-            clear_await = file_list.clear()
-        await clear_await
-        if self._unmounting or not self.is_running:
-            return
+        max_items = 250
+        visible_files = files[:max_items]
+        list_sig = (
+            len(files),
+            tuple(
+                (f.path, f.status, f.staged, f.unstaged, f.untracked, f.additions, f.deletions)
+                for f in visible_files
+            ),
+        )
 
         if not files:
+            if self._last_file_list_sig != list_sig:
+                self._last_file_list_sig = list_sig
+                with file_list.prevent(ListView.Highlighted):
+                    clear_await = file_list.clear()
+                await clear_await
+            if self._unmounting or not self.is_running:
+                return
+            self._last_selected_change_sig = None
             await self._render_selected_diff(None)
             return
 
         selected_idx = 0
-        items: list[FileChangeItem] = []
-        for idx, change in enumerate(files):
-            items.append(FileChangeItem(change))
+        for idx, change in enumerate(visible_files):
             if change.path == target_path:
                 selected_idx = idx
+                break
 
-        await file_list.extend(items)
-        if self._unmounting or not self.is_running:
-            return
+        if list_sig != self._last_file_list_sig:
+            self._last_file_list_sig = list_sig
+            with file_list.prevent(ListView.Highlighted):
+                clear_await = file_list.clear()
+            await clear_await
+            if self._unmounting or not self.is_running:
+                return
+
+            items: list[FileChangeItem] = [FileChangeItem(c) for c in visible_files]
+            await file_list.extend(items)
+            if self._unmounting or not self.is_running:
+                return
 
         with file_list.prevent(ListView.Highlighted):
             file_list.index = selected_idx
-        await self._render_selected_diff(files[selected_idx])
+
+        selected_change = next((f for f in files if f.path == target_path), visible_files[selected_idx])
+        selected_sig = (
+            selected_change.path,
+            selected_change.status,
+            selected_change.staged,
+            selected_change.unstaged,
+            selected_change.untracked,
+            selected_change.additions,
+            selected_change.deletions,
+            self._repo_state.fingerprint,
+        )
+        if selected_sig != self._last_selected_change_sig:
+            self._last_selected_change_sig = selected_sig
+            await self._render_selected_diff(selected_change)
 
     def _format_diff_meta_line(self, change: FileChange, hunk_count: int) -> str:
         active_cwd = str(self._active_cwd())
         hunk_label = "hunk" if hunk_count == 1 else "hunks"
         lang = detect_diff_language(change.path)
         lang_part = f"  ·  {lang}" if lang else ""
-        line = f"{change.path}{lang_part}  ·  {hunk_count} {hunk_label}  ·  +{change.additions} -{change.deletions}"
+        total_files = len(self._repo_state.files)
+        cap_note = f"  ·  showing 250/{total_files} files" if total_files > 250 else ""
+        line = f"{change.path}{lang_part}  ·  {hunk_count} {hunk_label}  ·  +{change.additions} -{change.deletions}{cap_note}"
         total_queued = sum(1 for c in self._diff_comments if c["cwd"] == active_cwd)
         if total_queued > 0:
             line += f"  ·  ◈ {total_queued} review (C)"
@@ -1170,12 +1217,15 @@ class AgWrapApp(App[None]):
             for c in self._diff_comments
             if c["path"] == change.path and c["cwd"] == active_cwd_str
         }
-        rendered, hunk_lines = render_diff_with_hunks(
+        rendered, hunk_lines = await asyncio.to_thread(
+            render_diff_with_hunks,
             diff_text,
             active_hunk_idx=active_hunk,
             commented_hunks=commented,
             file_path=change.path,
         )
+        if render_seq != self._diff_render_seq or self._unmounting or not self.is_running:
+            return
         self._current_hunk_lines = hunk_lines
         self._current_hunk_idx = active_hunk if hunk_lines else -1
         meta.update(self._format_diff_meta_line(change, len(hunk_lines_raw)))
@@ -1625,6 +1675,9 @@ class AgWrapApp(App[None]):
             diff_pane.remove_class("fullscreen")
 
         self._update_banner()
+        if self._diff_open and self._diff_dirty and not self._unmounting and self.is_running:
+            self._diff_dirty = False
+            self.run_worker(self._render_file_list(), exclusive=False)
 
     def action_toggle_diff(self) -> None:
         if self._diff_open:
