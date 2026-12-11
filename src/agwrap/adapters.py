@@ -117,6 +117,7 @@ WRAPPER_COMMANDS: list[AgentCommand] = [
     AgentCommand(":usage", "Show visual quota & session usage card"),
     AgentCommand(":copy", "Copy last assistant response (or ':copy code' for last code block)", takes_args=True, arg_hint="[code]"),
     AgentCommand(":view", "Open a workspace file in fullscreen syntax viewer (or Ctrl+Click path)", takes_args=True, arg_hint="<path>"),
+    AgentCommand(":sh", "Run a local shell command (or prefix with !<cmd>)", takes_args=True, arg_hint="<command>"),
     AgentCommand(":model", "Switch active model", takes_args=True, arg_hint="<slug>"),
     AgentCommand(":mode", "Switch permission mode (Shift+Tab)", takes_args=True, arg_hint="[mode]"),
     AgentCommand(":resume", "Open Resume modal (Ctrl+R) or resume by ID", takes_args=True, arg_hint="[id]"),

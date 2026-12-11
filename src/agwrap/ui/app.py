@@ -147,6 +147,7 @@ class AgWrapCommandProvider(Provider):
             ("Session: Copy Last Code Block", "Copy the last fenced code block from the last response (:copy code)", lambda: app._copy_last(code_only=True)),
             ("View: Previous Bot Turn", "Jump to previous response turn in stream (Ctrl+Up)", app.action_prev_turn),
             ("View: Next Bot Turn", "Jump to next response turn in stream (Ctrl+Down)", app.action_next_turn),
+            ("Shell: Run Local Command", "Execute a shell command in workspace (!<cmd>)", lambda: app.prefill_input("!")),
             ("View: Toggle Diff Drawer", "Expand or collapse right Diff drawer (Ctrl+D)", app.action_toggle_diff),
             ("View: Toggle Fullscreen Diff", "Expand Diff view to fullscreen", lambda: app._apply_diff_state(open=True, fullscreen=not app._diff_fullscreen)),
             ("View: Toggle Thought Trail", "Expand or collapse the agent thinking block (Ctrl+T)", app.action_toggle_thinking),
@@ -406,7 +407,7 @@ class AgWrapApp(App[None]):
                 yield Static("❯", id="prompt-prefix")
                 yield CommandInput(
                     id="command-input",
-                    placeholder="Prompt (Shift+Enter/Ctrl+J newline), @file, /cmd, :cmd (:help)...",
+                    placeholder="Prompt (Shift+Enter newline), !shell, @file, /cmd, :cmd (:help)...",
                 )
         yield Footer()
 
@@ -1298,6 +1299,16 @@ class AgWrapApp(App[None]):
                     bar.update(preview)
                     bar.add_class("visible")
                     return
+            elif stripped.startswith("!"):
+                self._matching_commands = []
+                self._matching_files = []
+                preview = Text()
+                preview.append("$ ", style="bold #fbbf24")
+                preview.append(self._active_cwd().name or str(self._active_cwd()), style="bold #e4e4e7")
+                preview.append("  ·  Local shell command (not sent to agent)", style="#a1a1aa")
+                bar.update(preview)
+                bar.add_class("visible")
+                return
             elif stripped.startswith(":") and " " not in stripped:
                 candidates = [
                     c for c in WRAPPER_COMMANDS if c.name.startswith(token.lower())
@@ -1385,7 +1396,13 @@ class AgWrapApp(App[None]):
             return
 
         inp.record_history(raw)
-        if raw.lower() == "/mode":
+        if raw.startswith("!"):
+            shell_cmd = raw[1:].strip()
+            if not shell_cmd:
+                self._write_wrapper_note("Usage: !<shell command>", error=True)
+            else:
+                self.run_worker(self._run_shell_command(shell_cmd), exclusive=False)
+        elif raw.lower() == "/mode":
             self.action_open_mode_picker()
         elif raw.lower() == "/resume":
             self.action_open_resume()
@@ -1393,6 +1410,68 @@ class AgWrapApp(App[None]):
             await self._dispatch_wrapper_command(raw)
         else:
             self.send_to_agent(raw)
+
+    def _append_stream_renderable(self, renderable: object) -> None:
+        sess = self.active_session
+        if sess is not None:
+            sess._append_row(renderable)
+            return
+        if self._unmounting:
+            return
+        streams = self.query("#agent-stream")
+        if streams:
+            streams.first(RichLog).write(renderable)
+
+    async def _run_shell_command(self, command: str) -> None:
+        from agwrap.transports import _strip_all_ansi
+
+        cwd = self._active_cwd()
+        hdr = Text()
+        hdr.append("❯ $ ", style="bold #fbbf24")
+        hdr.append(command, style="bold #f4f4f5")
+        hdr.append(f"  ({cwd.name or cwd})", style="dim #71717a")
+        self._append_stream_renderable(hdr)
+
+        started = time.monotonic()
+        try:
+            proc = await asyncio.create_subprocess_shell(
+                command,
+                cwd=cwd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout_b, stderr_b = await proc.communicate()
+            elapsed = max(0.0, time.monotonic() - started)
+            out_txt = _strip_all_ansi(stdout_b.decode("utf-8", errors="replace")).rstrip("\n")
+            err_txt = _strip_all_ansi(stderr_b.decode("utf-8", errors="replace")).rstrip("\n")
+            combined_lines: list[str] = []
+            if out_txt:
+                combined_lines.extend(out_txt.splitlines())
+            if err_txt:
+                combined_lines.extend(err_txt.splitlines())
+
+            max_lines = 120
+            truncated = len(combined_lines) > max_lines
+            shown = combined_lines[:max_lines]
+            for line in shown:
+                row = Text()
+                row.append("  │ ", style="#3f3f46")
+                row.append(line, style="#d4d4d8" if proc.returncode == 0 else "#fca5a5")
+                self._append_stream_renderable(row)
+            if truncated:
+                self._append_stream_renderable(
+                    Text(f"  │ … ({len(combined_lines) - max_lines} more lines truncated)", style="dim #71717a")
+                )
+
+            ftr = Text()
+            if proc.returncode == 0:
+                ftr.append(f"  ✓ exit 0 · {elapsed:.2f}s", style="dim #4ade80")
+            else:
+                ftr.append(f"  ✖ exit {proc.returncode} · {elapsed:.2f}s", style="bold #f87171")
+            self._append_stream_renderable(ftr)
+            await self.refresh_git_state(force=True)
+        except Exception as exc:
+            self._write_wrapper_note(f"Shell command failed: {exc}", error=True)
 
     def prefill_input(self, text: str) -> None:
         inp = self.query_one("#command-input", CommandInput)
@@ -1463,6 +1542,11 @@ class AgWrapApp(App[None]):
                 self._write_wrapper_note("Usage: :view <path[:line]>", error=True)
             else:
                 self._open_file_viewer_from_raw(arg)
+        elif cmd in (":sh", ":shell", ":!"):
+            if not arg:
+                self._write_wrapper_note("Usage: :sh <shell command> (or !<cmd>)", error=True)
+            else:
+                self.run_worker(self._run_shell_command(arg), exclusive=False)
         elif cmd == ":worktree":
             await self._handle_worktree_cmd(arg)
         elif cmd == ":notify":

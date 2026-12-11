@@ -3119,3 +3119,45 @@ async def test_ctrl_click_file_viewer_fullscreen(
         await _wait_until(lambda: not isinstance(app.screen, FileViewerModal), timeout=4.0)
 
 
+async def test_inline_shell_command_execution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg_dir = tmp_path / "cfg"
+    monkeypatch.setenv("AGWRAP_CONFIG_DIR", str(cfg_dir))
+
+    fake_script = tmp_path / "fake_claude.py"
+    fake_script.write_text(
+        "import json, sys\n"
+        "print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': 'sh1111'}), flush=True)\n"
+        "for _ in sys.stdin:\n"
+        "    pass\n",
+        encoding="utf-8",
+    )
+
+    app = AgWrapApp(
+        adapter=ADAPTERS["claude"],
+        cmd=[sys.executable, str(fake_script)],
+        cwd=tmp_path,
+        open_launcher=False,
+    )
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        stream = app.query_one("#agent-stream", AtmosphericRichLog)
+        cmd_input = app.query_one("#command-input", CommandInput)
+        await _wait_until(lambda: app.active_session is not None, timeout=4.0)
+
+        cmd_input.focus()
+        cmd_input.value = "!echo shell_ok_123"
+        await pilot.press("enter")
+        await _wait_until(
+            lambda: "shell_ok_123" in _stream_text(stream) and "exit 0" in _stream_text(stream),
+            timeout=4.0,
+        )
+
+        # Failing command shows non-zero exit code
+        cmd_input.value = ":sh python3 -c 'import sys; sys.exit(7)'"
+        await pilot.press("enter")
+        await _wait_until(lambda: "exit 7" in _stream_text(stream), timeout=4.0)
+
+
+
