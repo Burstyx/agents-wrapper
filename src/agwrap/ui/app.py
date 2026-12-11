@@ -403,45 +403,46 @@ class AgWrapApp(App[None]):
                 yield ThinkingPanel(id="thinking-panel", markup=False)
                 yield Static("", id="live-stream-preview", markup=False)
                 yield TurnStatusLine(id="turn-status", markup=False)
-            with DiffExplorerPane(id="diff-pane"):
-                yield Input(
-                    id="diff-file-filter",
-                    placeholder="Filter files (Esc clear)...",
-                    compact=True,
-                )
-                yield ListView(id="file-list")
-                with Vertical(id="diff-content-col"):
-                    yield Static("No file selected", id="diff-meta", markup=False)
-                    yield RichLog(
-                        id="diff-view",
-                        highlight=False,
-                        markup=False,
-                        wrap=False,
-                        auto_scroll=False,
+            with Vertical(id="side-dock"):
+                with DiffExplorerPane(id="diff-pane"):
+                    yield Input(
+                        id="diff-file-filter",
+                        placeholder="Filter files (Esc clear)...",
+                        compact=True,
+                    )
+                    yield ListView(id="file-list")
+                    with Vertical(id="diff-content-col"):
+                        yield Static("No file selected", id="diff-meta", markup=False)
+                        yield RichLog(
+                            id="diff-view",
+                            highlight=False,
+                            markup=False,
+                            wrap=False,
+                            auto_scroll=False,
+                        )
+                        yield Static(
+                            "j/k nav · n/p hunk · s/S stage · x/X rev · c/C review · P push · f full · Esc",
+                            id="diff-hints",
+                            markup=False,
+                        )
+                with ChecklistPane(id="checklist-pane"):
+                    yield Static("◈ Checklist", id="checklist-header", markup=False)
+                    yield Input(
+                        id="checklist-input",
+                        placeholder="New task (Enter save, Esc cancel)...",
+                        compact=True,
                     )
                     yield Static(
-                        "j/k nav · n/p hunk · s/S stage · x/X rev · c/C review · P push · f full · Esc",
-                        id="diff-hints",
+                        "No tasks yet.\nPress 'a' to add a task or ask the agent.",
+                        id="checklist-empty",
                         markup=False,
                     )
-            with ChecklistPane(id="checklist-pane"):
-                yield Static("◈ Checklist", id="checklist-header", markup=False)
-                yield Input(
-                    id="checklist-input",
-                    placeholder="New task (Enter save, Esc cancel)...",
-                    compact=True,
-                )
-                yield Static(
-                    "No tasks yet.\nPress 'a' to add a task or ask the agent.",
-                    id="checklist-empty",
-                    markup=False,
-                )
-                yield ListView(id="checklist-list")
-                yield Static(
-                    "a add · space toggle · e edit · m state · d del · J/K move · s send · f full · Esc",
-                    id="checklist-hints",
-                    markup=False,
-                )
+                    yield ListView(id="checklist-list")
+                    yield Static(
+                        "a add · space toggle · e edit · m state · d del · J/K move · s send · f full · Esc",
+                        id="checklist-hints",
+                        markup=False,
+                    )
         with Vertical(id="command-dock"):
             yield Static("", id="suggestions")
             with Horizontal(id="prompt-row"):
@@ -1879,38 +1880,60 @@ class AgWrapApp(App[None]):
         else:
             self.query_one("#command-input", CommandInput).focus()
 
-    def _apply_diff_state(self, *, open: bool, fullscreen: bool) -> None:
-        self._diff_open = open
-        self._diff_fullscreen = open and fullscreen
-
+    def _sync_side_dock(self) -> None:
         stream_pane = self.query_one("#stream-pane", Vertical)
+        side_dock = self.query_one("#side-dock", Vertical)
         diff_pane = self.query_one("#diff-pane", DiffExplorerPane)
         checklist_pane = self.query_one("#checklist-pane", ChecklistPane)
 
-        if self._diff_open and self._checklist_open:
-            if self._diff_fullscreen or self._checklist_fullscreen or self.size.width < 130:
-                self._checklist_open = False
-                self._checklist_fullscreen = False
-                checklist_pane.add_class("hidden")
-                checklist_pane.remove_class("fullscreen")
+        any_full = (self._diff_open and self._diff_fullscreen) or (
+            self._checklist_open and self._checklist_fullscreen
+        )
+        if any_full:
+            stream_pane.add_class("hidden")
+            side_dock.remove_class("hidden")
+            side_dock.add_class("fullscreen")
+        elif self._diff_open or self._checklist_open:
+            stream_pane.remove_class("hidden")
+            side_dock.remove_class("hidden")
+            side_dock.remove_class("fullscreen")
+        else:
+            stream_pane.remove_class("hidden")
+            side_dock.add_class("hidden")
+            side_dock.remove_class("fullscreen")
 
-        if not self._diff_open:
-            if not self._checklist_fullscreen:
-                stream_pane.remove_class("hidden")
+        if self._diff_open and not (self._checklist_open and self._checklist_fullscreen):
+            diff_pane.remove_class("hidden")
+            if self._diff_fullscreen:
+                diff_pane.add_class("fullscreen")
+            else:
+                diff_pane.remove_class("fullscreen")
+        else:
             diff_pane.add_class("hidden")
             diff_pane.remove_class("fullscreen")
-        elif self._diff_fullscreen:
-            stream_pane.add_class("hidden")
-            diff_pane.remove_class("hidden")
-            diff_pane.add_class("fullscreen")
+
+        if self._checklist_open and not (self._diff_open and self._diff_fullscreen):
+            checklist_pane.remove_class("hidden")
+            if self._checklist_fullscreen:
+                checklist_pane.add_class("fullscreen")
+            else:
+                checklist_pane.remove_class("fullscreen")
+        else:
+            checklist_pane.add_class("hidden")
+            checklist_pane.remove_class("fullscreen")
+
+    def _apply_diff_state(self, *, open: bool, fullscreen: bool) -> None:
+        self._diff_open = open
+        self._diff_fullscreen = open and fullscreen
+        if self._diff_fullscreen:
+            self._checklist_fullscreen = False
+
+        self._sync_side_dock()
+        if self._diff_open and self._diff_fullscreen:
             if self._repo_state.files:
                 self.query_one("#file-list", ListView).focus()
             else:
                 self.query_one("#diff-view", RichLog).focus()
-        else:
-            stream_pane.remove_class("hidden")
-            diff_pane.remove_class("hidden")
-            diff_pane.remove_class("fullscreen")
 
         self._update_banner()
         if self._diff_open and self._diff_dirty and not self._unmounting and self.is_running:
@@ -1938,32 +1961,12 @@ class AgWrapApp(App[None]):
     def _apply_checklist_state(self, *, open: bool, fullscreen: bool) -> None:
         self._checklist_open = open
         self._checklist_fullscreen = open and fullscreen
+        if self._checklist_fullscreen:
+            self._diff_fullscreen = False
 
-        stream_pane = self.query_one("#stream-pane", Vertical)
-        diff_pane = self.query_one("#diff-pane", DiffExplorerPane)
-        checklist_pane = self.query_one("#checklist-pane", ChecklistPane)
-
-        if self._checklist_open and self._diff_open:
-            if self._checklist_fullscreen or self._diff_fullscreen or self.size.width < 130:
-                self._diff_open = False
-                self._diff_fullscreen = False
-                diff_pane.add_class("hidden")
-                diff_pane.remove_class("fullscreen")
-
-        if not self._checklist_open:
-            if not self._diff_fullscreen:
-                stream_pane.remove_class("hidden")
-            checklist_pane.add_class("hidden")
-            checklist_pane.remove_class("fullscreen")
-        elif self._checklist_fullscreen:
-            stream_pane.add_class("hidden")
-            checklist_pane.remove_class("hidden")
-            checklist_pane.add_class("fullscreen")
+        self._sync_side_dock()
+        if self._checklist_open and self._checklist_fullscreen:
             self.query_one("#checklist-list", ListView).focus()
-        else:
-            stream_pane.remove_class("hidden")
-            checklist_pane.remove_class("hidden")
-            checklist_pane.remove_class("fullscreen")
 
         self._update_banner()
         if self._checklist_open and not self._unmounting and self.is_running:

@@ -3417,24 +3417,39 @@ async def test_checklist_pane_toggle_user_edit_and_agent_sync(
         assert app._checklist_open is True
         assert not pane.has_class("hidden")
 
-        # User adds a task with 'a' -> Enter
+        # User adds a long task with 'a' -> Enter (verifies horizontal scrollability)
         await pilot.press("a")
         await pilot.pause()
         chk_inp = app.query_one("#checklist-input", Input)
         assert chk_inp.has_class("visible")
-        chk_inp.value = "User added task"
+        long_title = "User added very long task title that overflows the checklist panel width horizontally for scrollbar"
+        chk_inp.value = long_title
         await pilot.press("enter")
         await _wait_until(lambda: len(app._checklist_items) == 3, timeout=3.0)
-        assert app._checklist_items[2].title == "User added task"
+        assert app._checklist_items[2].title == long_title
         assert app._checklist_items[2].owner == "user"
 
-        # Toggle item with space
+        # Toggle item with space and check horizontal scrollability
         lv = app.query_one("#checklist-list", ListView)
         lv.index = 2
         await pilot.press("space")
         await _wait_until(lambda: app._checklist_items[2].status == "done", timeout=3.0)
+        await _wait_until(lambda: lv.max_scroll_x > 0, timeout=3.0)
+
+        # Opening Diff (Ctrl+D) keeps Checklist open and splits #side-dock vertically
+        await pilot.press("ctrl+d")
+        await pilot.pause()
+        side_dock = app.query_one("#side-dock")
+        diff_pane = app.query_one("#diff-pane")
+        assert app._diff_open is True and app._checklist_open is True
+        assert not side_dock.has_class("hidden")
+        assert not diff_pane.has_class("hidden")
+        assert not pane.has_class("hidden")
+        await pilot.press("ctrl+d")
+        await pilot.pause()
 
         # Escape closes ChecklistPane and returns focus to command-input
+        lv.focus()
         await pilot.press("escape")
         await pilot.pause()
         assert app._checklist_open is False

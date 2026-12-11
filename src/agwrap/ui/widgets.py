@@ -858,7 +858,7 @@ class ChecklistItemRow(ListItem):
     def __init__(self, item: ChecklistItem, index: int) -> None:
         self.item = item
         self.index = index
-        txt = Text()
+        txt = Text(no_wrap=True)
         if item.status == "done":
             txt.append("✓ ", style="bold #4ade80")
             txt.append(item.title, style="dim strike #71717a")
