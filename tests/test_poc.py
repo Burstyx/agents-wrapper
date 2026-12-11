@@ -3771,3 +3771,31 @@ def test_strip_agent_markup_removes_internal_xml_from_history() -> None:
     assert strip_agent_markup(raw) == "Fix the bug in src/app.py"
     assert strip_agent_markup("<command-name>/clear</command-name>") == ""
     assert strip_agent_markup("keep <b>this</b> as is") == "keep <b>this</b> as is"
+
+
+@pytest.mark.asyncio
+async def test_stream_selection_is_visibly_highlighted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rich.text import Text as RichText
+    from textual.geometry import Offset
+    from textual.selection import Selection
+
+    monkeypatch.setenv("AGWRAP_CONFIG_DIR", str(tmp_path / "cfg"))
+    app = AgWrapApp(
+        adapter=ADAPTERS["claude"],
+        cmd=[sys.executable, "-c", "import sys; sys.stdin.read()"],
+        cwd=tmp_path,
+        open_launcher=False,
+    )
+    async with app.run_test(size=(100, 30)) as pilot:
+        stream = app.query_one("#agent-stream", AtmosphericRichLog)
+        await _wait_until(lambda: app.active_session is not None, timeout=4.0)
+        stream.write(RichText("selectable_marker_text"))
+        await pilot.pause()
+        row = next(i for i, s in enumerate(stream.lines) if "selectable_marker_text" in s.text)
+        before = stream.render_line(row - stream.scroll_offset.y)
+        app.screen.selections = {stream: Selection(Offset(0, row), Offset(10, row))}
+        after = stream.render_line(row - stream.scroll_offset.y)
+        assert before.text == after.text
+        assert [s.style for s in before] != [s.style for s in after]

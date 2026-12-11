@@ -2352,6 +2352,7 @@ class AgWrapApp(App[None]):
         selected = self._current_selected_text()
         if selected:
             self._copy_text_to_clipboard(selected, label="selection", silent=True)
+            self.notify(f"Copied {len(selected)} chars", timeout=1.5)
 
     def _check_screensaver_idle(self) -> None:
         if not self._screensaver_enabled or self._unmounting:

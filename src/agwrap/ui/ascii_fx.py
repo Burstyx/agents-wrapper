@@ -485,6 +485,29 @@ class AtmosphericRichLog(RichLog):
         self.refresh()
 
     def render_line(self, y: int) -> Strip:
+        strip = self._render_line_base(y)
+        selection = self.text_selection
+        if selection is None:
+            return strip
+        try:
+            line_idx = self.scroll_offset.y + y
+            span = selection.get_span(line_idx)
+            if span is None:
+                return strip
+            start, end = span
+            scroll_x = self.scroll_offset.x
+            width = strip.cell_length
+            start = max(0, start - scroll_x)
+            end = width if end == -1 else max(0, min(width, end - scroll_x))
+            if end <= start:
+                return strip
+            sel_style = self.screen.get_component_rich_style("screen--selection")
+            before, middle, after = strip.divide([start, end, width])
+            return Strip.join([before, middle.apply_style(sel_style), after])
+        except Exception:
+            return strip
+
+    def _render_line_base(self, y: int) -> Strip:
         if self._intensity <= 0.001:
             return super().render_line(y)
 
