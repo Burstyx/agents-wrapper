@@ -131,6 +131,12 @@ class UsageReportEvent:
     is_error: bool = False
 
 
+@dataclass(frozen=True)
+class ChecklistUpdateEvent:
+    mode: str = "replace"
+    items: list[dict[str, str]] = field(default_factory=list)
+
+
 AgentEvent = (
     SessionInitEvent
     | TextDeltaEvent
@@ -146,5 +152,6 @@ AgentEvent = (
     | ContextUsageEvent
     | ControlAckEvent
     | UsageReportEvent
+    | ChecklistUpdateEvent
     | NoticeEvent
 )

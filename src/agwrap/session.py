@@ -18,11 +18,13 @@ from agwrap.adapters import (
     get_permission_mode_info,
     resolve_permission_mode,
 )
+from agwrap.checklist import checklist_file_for_cwd
 from agwrap.events import (
     ActivityEvent,
     AgentEvent,
     AskUserQuestionEvent,
     AssistantMessageEvent,
+    ChecklistUpdateEvent,
     ContextUsageEvent,
     ControlAckEvent,
     NoticeEvent,
@@ -163,6 +165,7 @@ class AgentSession:
             effort=self.effort,
             sandbox=self.sandbox,
             debug_log=self.debug_log,
+            env={"AGWRAP_CHECKLIST_FILE": str(checklist_file_for_cwd(self.cwd))},
         )
 
         self.state: AgentState = AgentState.STOPPED
@@ -173,6 +176,7 @@ class AgentSession:
         self.last_usage_data: Any = None
         self.last_usage_raw: str = ""
         self.context_tokens: int | None = None
+        self.pending_checklist_updates: list[ChecklistUpdateEvent] = []
         self.context_window: int | None = None
         self.entries: list[RenderableType] = []
         self.delta_buf: str = ""
@@ -887,6 +891,7 @@ class AgentSession:
                 row.append("  · Ctrl+O", style="dim #52525b")
             self._append_row(row)
             self._emit("git_hint")
+            self._emit("checklist_sync")
             return
 
         if isinstance(event, TurnResultEvent):
@@ -993,6 +998,11 @@ class AgentSession:
                     data=event.data,
                     raw_text=event.raw_text,
                 )
+            return
+
+        if isinstance(event, ChecklistUpdateEvent):
+            self.pending_checklist_updates.append(event)
+            self._emit("checklist")
             return
 
         if isinstance(event, NoticeEvent):

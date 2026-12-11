@@ -19,6 +19,7 @@ from agwrap.events import (
     AgentEvent,
     AskUserQuestionEvent,
     AssistantMessageEvent,
+    ChecklistUpdateEvent,
     ClarifyingQuestion,
     ContextUsageEvent,
     ControlAckEvent,
@@ -74,6 +75,72 @@ def _strip_all_ansi(text: str) -> str:
 
 def _is_edit_tool(name: str) -> bool:
     return name.strip().lower() in EDIT_TOOL_NAMES
+
+
+def _extract_checklist_event(
+    tool_name: str, tool_input: Any
+) -> ChecklistUpdateEvent | None:
+    if not isinstance(tool_input, dict):
+        return None
+    norm = tool_name.strip().lower()
+    if norm in ("todowrite", "todo_write", "update_steps", "update_plan"):
+        raw_list = (
+            tool_input.get("todos")
+            or tool_input.get("steps")
+            or tool_input.get("plan")
+        )
+        if not isinstance(raw_list, list):
+            return None
+        items: list[dict[str, str]] = []
+        for idx, entry in enumerate(raw_list):
+            if isinstance(entry, str):
+                title = entry.strip()
+                if title:
+                    items.append({"id": f"ag-{idx + 1}", "title": title, "status": "pending"})
+            elif isinstance(entry, dict):
+                title = str(
+                    entry.get("title")
+                    or entry.get("content")
+                    or entry.get("step")
+                    or entry.get("text")
+                    or ""
+                ).strip()
+                if title:
+                    items.append(
+                        {
+                            "id": str(entry.get("id") or f"ag-{idx + 1}"),
+                            "title": title,
+                            "status": str(entry.get("status") or "pending"),
+                        }
+                    )
+        return ChecklistUpdateEvent(mode="replace", items=items)
+    if norm in ("taskcreate", "task_create"):
+        title = str(
+            tool_input.get("subject")
+            or tool_input.get("title")
+            or tool_input.get("description")
+            or ""
+        ).strip()
+        if not title:
+            return None
+        return ChecklistUpdateEvent(
+            mode="add",
+            items=[{"title": title, "status": "pending"}],
+        )
+    if norm in ("taskupdate", "task_update"):
+        return ChecklistUpdateEvent(
+            mode="update",
+            items=[
+                {
+                    "id": str(tool_input.get("taskId") or tool_input.get("id") or ""),
+                    "title": str(
+                        tool_input.get("subject") or tool_input.get("title") or ""
+                    ),
+                    "status": str(tool_input.get("status") or ""),
+                }
+            ],
+        )
+    return None
 
 
 def _extract_full_text(raw: Any, limit: int = 50_000) -> str:
@@ -914,6 +981,9 @@ class ClaudeStreamTransport(NDJSONTransport):
                             is_edit=_is_edit_tool(tname),
                         )
                     )
+                    chk_ev = _extract_checklist_event(tname, tinput)
+                    if chk_ev is not None:
+                        self._on_event(chk_ev)
             return
 
         if msg_type == "user":
@@ -1337,6 +1407,9 @@ class AgyStreamTransport(NDJSONTransport):
                             is_edit=_is_edit_tool(t_name),
                         )
                     )
+                    chk_ev = _extract_checklist_event(t_name, params)
+                    if chk_ev is not None:
+                        self._on_event(chk_ev)
                 if state == "DONE":
                     err_obj = tool_info.get("error")
                     is_err = bool(err_obj)

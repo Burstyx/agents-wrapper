@@ -28,6 +28,7 @@ from agwrap.adapters import (
     detect_installed_adapters,
     get_permission_mode_info,
 )
+from agwrap.checklist import ChecklistItem
 from agwrap.events import AskUserQuestionEvent, PermissionRequestEvent
 from agwrap.files import (
     append_prompt_history,
@@ -849,6 +850,281 @@ class DiffExplorerPane(Vertical):
                 self.query_one("#file-list", ListView).focus()
             return
         self.post_message(self.ExitDiffRequested())
+
+
+class ChecklistItemRow(ListItem):
+    """Single row inside ChecklistPane."""
+
+    def __init__(self, item: ChecklistItem, index: int) -> None:
+        self.item = item
+        self.index = index
+        txt = Text()
+        if item.status == "done":
+            txt.append("✓ ", style="bold #4ade80")
+            txt.append(item.title, style="dim strike #71717a")
+        elif item.status == "in_progress":
+            txt.append("◐ ", style="bold #fbbf24")
+            txt.append(item.title, style="bold #f4f4f5")
+        elif item.status == "skipped":
+            txt.append("⊘ ", style="dim #52525b")
+            txt.append(item.title, style="dim #52525b")
+        else:
+            txt.append("○ ", style="#a1a1aa")
+            txt.append(item.title, style="#e4e4e7")
+        if item.owner == "agent":
+            txt.append("  ◈", style="dim #a78bfa")
+        super().__init__(Label(txt, markup=False))
+
+
+class ChecklistPane(Vertical):
+    """Keyboard-first collapsible right Checklist drawer shared between user & agent."""
+
+    BINDINGS = [
+        Binding("j", "move_down", "Down", show=False),
+        Binding("k", "move_up", "Up", show=False),
+        Binding("space", "toggle_item", "Toggle"),
+        Binding("enter", "toggle_item", "Toggle", show=False),
+        Binding("m", "cycle_item", "State"),
+        Binding("a", "add_item", "Add"),
+        Binding("e", "edit_item", "Edit"),
+        Binding("d", "delete_item", "Del", show=False),
+        Binding("backspace", "delete_item", "Del", show=False),
+        Binding("delete", "delete_item", "Del", show=False),
+        Binding("J", "move_item_down", "Move Down", show=False),
+        Binding("K", "move_item_up", "Move Up", show=False),
+        Binding("c", "clear_done", "Clear Done", show=False),
+        Binding("x", "clear_all", "Clear All", show=False),
+        Binding("s", "send_checklist", "Send"),
+        Binding("f", "toggle_fullscreen", "Full"),
+        Binding("escape", "exit_checklist", "Back"),
+    ]
+
+    class ToggleItemRequested(Message):
+        def __init__(self, index: int) -> None:
+            super().__init__()
+            self.index = index
+
+    class CycleItemRequested(Message):
+        def __init__(self, index: int) -> None:
+            super().__init__()
+            self.index = index
+
+    class AddItemRequested(Message):
+        def __init__(self, title: str) -> None:
+            super().__init__()
+            self.title = title
+
+    class EditItemRequested(Message):
+        def __init__(self, index: int, title: str) -> None:
+            super().__init__()
+            self.index = index
+            self.title = title
+
+    class DeleteItemRequested(Message):
+        def __init__(self, index: int) -> None:
+            super().__init__()
+            self.index = index
+
+    class MoveItemRequested(Message):
+        def __init__(self, index: int, delta: int) -> None:
+            super().__init__()
+            self.index = index
+            self.delta = delta
+
+    class ClearDoneRequested(Message):
+        pass
+
+    class ClearAllRequested(Message):
+        pass
+
+    class SendChecklistRequested(Message):
+        pass
+
+    class FullscreenToggleRequested(Message):
+        pass
+
+    class ExitChecklistRequested(Message):
+        pass
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._edit_index: int | None = None
+
+    def _input_focused(self) -> bool:
+        inputs = self.query("#checklist-input")
+        return bool(inputs and self.app.focused is inputs.first())
+
+    def _selected_index(self) -> int | None:
+        lv = self.query_one("#checklist-list", ListView)
+        if lv.index is None or lv.index < 0 or lv.index >= len(lv.children):
+            return None
+        return lv.index
+
+    def open_add_input(self) -> None:
+        self._edit_index = None
+        inp = self.query_one("#checklist-input", Input)
+        inp.placeholder = "New task (Enter save, Esc cancel)..."
+        inp.value = ""
+        inp.add_class("visible")
+        inp.focus()
+
+    def open_edit_input(self, index: int, current_title: str) -> None:
+        self._edit_index = index
+        inp = self.query_one("#checklist-input", Input)
+        inp.placeholder = "Edit task (Enter save, Esc cancel)..."
+        inp.value = current_title
+        inp.add_class("visible")
+        inp.focus()
+
+    def close_input(self) -> None:
+        self._edit_index = None
+        inp = self.query_one("#checklist-input", Input)
+        inp.value = ""
+        inp.remove_class("visible")
+        self.query_one("#checklist-list", ListView).focus()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id != "checklist-input":
+            return
+        event.stop()
+        title = " ".join((event.value or "").split()).strip()
+        edit_idx = self._edit_index
+        self.close_input()
+        if not title:
+            return
+        if edit_idx is not None:
+            self.post_message(self.EditItemRequested(edit_idx, title))
+        else:
+            self.post_message(self.AddItemRequested(title))
+
+    async def render_items(
+        self, items: list[ChecklistItem], selected_index: int | None = None
+    ) -> None:
+        header = self.query_one("#checklist-header", Static)
+        empty = self.query_one("#checklist-empty", Static)
+        lv = self.query_one("#checklist-list", ListView)
+
+        total = len(items)
+        done = sum(1 for it in items if it.status == "done")
+        active = sum(1 for it in items if it.status == "in_progress")
+        pct = int(round((done / total) * 100)) if total else 0
+        bar_w = 8
+        filled = int(round((done / total) * bar_w)) if total else 0
+
+        hdr = Text(no_wrap=True)
+        hdr.append("◈ ", style="bold #a78bfa")
+        hdr.append("Checklist", style="bold #f4f4f5")
+        if total:
+            hdr.append(f"  ·  {done}/{total}", style="#a1a1aa")
+            if active:
+                hdr.append(f" · ◐{active}", style="#fbbf24")
+            hdr.append("  ")
+            hdr.append("█" * filled, style="#4ade80" if done == total else "#a78bfa")
+            hdr.append("░" * (bar_w - filled), style="#3f3f46")
+            hdr.append(f" {pct}%", style="dim #a1a1aa")
+        else:
+            hdr.append("  ·  empty", style="dim #71717a")
+        header.update(hdr)
+
+        if total == 0:
+            empty.remove_class("hidden")
+        else:
+            empty.add_class("hidden")
+
+        prev_idx = selected_index if selected_index is not None else lv.index
+        with lv.prevent(ListView.Highlighted):
+            await lv.clear()
+            if items:
+                await lv.extend([ChecklistItemRow(it, i) for i, it in enumerate(items)])
+                target = 0 if prev_idx is None else max(0, min(prev_idx, len(items) - 1))
+                lv.index = target
+
+    def action_move_down(self) -> None:
+        if self._input_focused():
+            return
+        self.query_one("#checklist-list", ListView).action_cursor_down()
+
+    def action_move_up(self) -> None:
+        if self._input_focused():
+            return
+        self.query_one("#checklist-list", ListView).action_cursor_up()
+
+    def action_toggle_item(self) -> None:
+        if self._input_focused():
+            return
+        idx = self._selected_index()
+        if idx is not None:
+            self.post_message(self.ToggleItemRequested(idx))
+
+    def action_cycle_item(self) -> None:
+        if self._input_focused():
+            return
+        idx = self._selected_index()
+        if idx is not None:
+            self.post_message(self.CycleItemRequested(idx))
+
+    def action_add_item(self) -> None:
+        if self._input_focused():
+            return
+        self.open_add_input()
+
+    def action_edit_item(self) -> None:
+        if self._input_focused():
+            return
+        lv = self.query_one("#checklist-list", ListView)
+        idx = self._selected_index()
+        if idx is None:
+            return
+        row = lv.children[idx]
+        if isinstance(row, ChecklistItemRow):
+            self.open_edit_input(idx, row.item.title)
+
+    def action_delete_item(self) -> None:
+        if self._input_focused():
+            return
+        idx = self._selected_index()
+        if idx is not None:
+            self.post_message(self.DeleteItemRequested(idx))
+
+    def action_move_item_down(self) -> None:
+        if self._input_focused():
+            return
+        idx = self._selected_index()
+        if idx is not None:
+            self.post_message(self.MoveItemRequested(idx, 1))
+
+    def action_move_item_up(self) -> None:
+        if self._input_focused():
+            return
+        idx = self._selected_index()
+        if idx is not None:
+            self.post_message(self.MoveItemRequested(idx, -1))
+
+    def action_clear_done(self) -> None:
+        if self._input_focused():
+            return
+        self.post_message(self.ClearDoneRequested())
+
+    def action_clear_all(self) -> None:
+        if self._input_focused():
+            return
+        self.post_message(self.ClearAllRequested())
+
+    def action_send_checklist(self) -> None:
+        if self._input_focused():
+            return
+        self.post_message(self.SendChecklistRequested())
+
+    def action_toggle_fullscreen(self) -> None:
+        if self._input_focused():
+            return
+        self.post_message(self.FullscreenToggleRequested())
+
+    def action_exit_checklist(self) -> None:
+        if self._input_focused():
+            self.close_input()
+            return
+        self.post_message(self.ExitChecklistRequested())
 
 
 class LauncherItem(ListItem):

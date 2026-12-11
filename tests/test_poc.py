@@ -3297,5 +3297,143 @@ def test_monkey_fix_load_conversation_model(tmp_path: Path, monkeypatch: pytest.
     assert load_conversation_model("claude", "conv-xyz", tmp_path) == "claude-sonnet-4-5"
 
 
+def test_checklist_markdown_roundtrip_and_agent_updates() -> None:
+    from agwrap.checklist import (
+        ChecklistItem,
+        apply_agent_checklist_update,
+        parse_checklist_markdown,
+        serialize_checklist_markdown,
+    )
+
+    items = [
+        ChecklistItem(id="u1", title="Add shortcut", status="pending", owner="user"),
+        ChecklistItem(id="a1", title="Implement widget", status="in_progress", owner="agent"),
+        ChecklistItem(id="a2", title="Run tests", status="done", owner="agent"),
+        ChecklistItem(id="u2", title="Optional polish", status="skipped", owner="user"),
+    ]
+    md = serialize_checklist_markdown(items)
+    parsed = parse_checklist_markdown(md)
+    assert [(p.title, p.status, p.owner) for p in parsed] == [
+        ("Add shortcut", "pending", "user"),
+        ("Implement widget", "in_progress", "agent"),
+        ("Run tests", "done", "agent"),
+        ("Optional polish", "skipped", "user"),
+    ]
+
+    replaced = apply_agent_checklist_update(
+        parsed,
+        mode="replace",
+        raw_items=[{"id": "1", "title": "Step one", "status": "completed"}],
+    )
+    assert len(replaced) == 1
+    assert replaced[0].status == "done"
+    assert replaced[0].owner == "agent"
+
+    added = apply_agent_checklist_update(
+        replaced,
+        mode="add",
+        raw_items=[{"id": "2", "title": "Step two", "status": "pending"}],
+    )
+    assert len(added) == 2
+
+    updated = apply_agent_checklist_update(
+        added,
+        mode="update",
+        raw_items=[{"id": "2", "title": "", "status": "in_progress"}],
+    )
+    assert updated[1].status == "in_progress"
+
+
+@pytest.mark.asyncio
+async def test_checklist_pane_toggle_user_edit_and_agent_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AGWRAP_CONFIG_DIR", str(tmp_path / "cfg"))
+    fake_script = tmp_path / "fake_claude_chk.py"
+    payload = json.dumps(
+        {
+            "type": "assistant",
+            "message": {
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "tu1",
+                        "name": "TodoWrite",
+                        "input": {
+                            "todos": [
+                                {"content": "Agent task 1", "status": "in_progress"},
+                                {"content": "Agent task 2", "status": "completed"},
+                            ]
+                        },
+                    }
+                ]
+            },
+        }
+    )
+    fake_script.write_text(
+        "import json, sys\n"
+        "print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': 'chk1'}), flush=True)\n"
+        "while True:\n"
+        "    raw = sys.stdin.readline()\n"
+        "    if not raw: break\n"
+        "    if not raw.strip(): continue\n"
+        f"    print({payload!r}, flush=True)\n"
+        "    print(json.dumps({'type': 'result', 'subtype': 'success'}), flush=True)\n",
+        encoding="utf-8",
+    )
+
+    app = AgWrapApp(
+        adapter=ADAPTERS["claude"],
+        cmd=[sys.executable, str(fake_script)],
+        cwd=tmp_path,
+        open_launcher=False,
+    )
+    async with app.run_test(size=(110, 30)) as pilot:
+        await _wait_until(
+            lambda: app.active_session is not None and app.active_session.state == AgentState.IDLE,
+            timeout=4.0,
+        )
+        cmd_input = app.query_one("#command-input", CommandInput)
+        cmd_input.focus()
+        cmd_input.value = "plan"
+        await pilot.press("enter")
+        await _wait_until(lambda: len(app._checklist_items) == 2, timeout=4.0)
+        assert app._checklist_items[0].title == "Agent task 1"
+        assert app._checklist_items[0].status == "in_progress"
+        assert app._checklist_items[1].status == "done"
+
+        # Ctrl+K opens ChecklistPane
+        await pilot.press("ctrl+k")
+        await pilot.pause()
+        pane = app.query_one("#checklist-pane")
+        assert app._checklist_open is True
+        assert not pane.has_class("hidden")
+
+        # User adds a task with 'a' -> Enter
+        await pilot.press("a")
+        await pilot.pause()
+        chk_inp = app.query_one("#checklist-input", Input)
+        assert chk_inp.has_class("visible")
+        chk_inp.value = "User added task"
+        await pilot.press("enter")
+        await _wait_until(lambda: len(app._checklist_items) == 3, timeout=3.0)
+        assert app._checklist_items[2].title == "User added task"
+        assert app._checklist_items[2].owner == "user"
+
+        # Toggle item with space
+        lv = app.query_one("#checklist-list", ListView)
+        lv.index = 2
+        await pilot.press("space")
+        await _wait_until(lambda: app._checklist_items[2].status == "done", timeout=3.0)
+
+        # Escape closes ChecklistPane and returns focus to command-input
+        await pilot.press("escape")
+        await pilot.pause()
+        assert app._checklist_open is False
+        assert pane.has_class("hidden")
+        assert app.focused is app.query_one("#command-input", CommandInput)
+
+
+
 
 

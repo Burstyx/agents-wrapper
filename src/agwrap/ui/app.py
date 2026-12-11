@@ -42,6 +42,14 @@ from agwrap.git_diff import (
     unstage_file,
 )
 from agwrap.history import PreviewTurn, SavedConversation
+from agwrap.checklist import (
+    ChecklistItem,
+    apply_agent_checklist_update,
+    checklist_file_for_cwd,
+    format_checklist_for_agent,
+    load_checklist,
+    save_checklist,
+)
 from agwrap.notify import send_terminal_notification
 from agwrap.session import ACTIVE_STATES, AgentSession, AgentState
 from agwrap.transports import _derive_agy_base_cmd
@@ -51,6 +59,7 @@ from agwrap.ui.widgets import (
     AgentLauncherModal,
     AsciiScreensaverModal,
     AskUserQuestionModal,
+    ChecklistPane,
     CommandInput,
     ConfirmRevertModal,
     DiffCommentModal,
@@ -149,6 +158,7 @@ class AgWrapCommandProvider(Provider):
             ("View: Next Bot Turn", "Jump to next response turn in stream (Ctrl+Down)", app.action_next_turn),
             ("Shell: Run Local Command", "Execute a shell command in workspace (!<cmd>)", lambda: app.prefill_input("!")),
             ("View: Toggle Diff Drawer", "Expand or collapse right Diff drawer (Ctrl+D)", app.action_toggle_diff),
+            ("View: Toggle Checklist Drawer", "Expand or collapse right Checklist drawer (Ctrl+K)", app.action_toggle_checklist),
             ("View: Toggle Fullscreen Diff", "Expand Diff view to fullscreen", lambda: app._apply_diff_state(open=True, fullscreen=not app._diff_fullscreen)),
             ("View: Toggle Thought Trail", "Expand or collapse the agent thinking block (Ctrl+T)", app.action_toggle_thinking),
             ("Git: Refresh Diffs", "Force rescan Git status & diffs (F5 / :refresh)", app.action_refresh_diffs),
@@ -217,6 +227,7 @@ class AgWrapApp(App[None]):
         Binding("shift+tab", "open_mode_picker", "Mode", priority=True),
         Binding("ctrl+o", "open_tools", "Tools", show=False, priority=True),
         Binding("ctrl+d", "toggle_diff", "Diff", priority=True),
+        Binding("ctrl+k", "toggle_checklist", "Tasks", priority=True),
         Binding("ctrl+y", "copy_last", "Copy"),
         Binding("ctrl+t", "toggle_thinking", "Thought", show=False, priority=True),
         Binding("ctrl+x", "interrupt_agent", "Stop", show=False, priority=True),
@@ -320,6 +331,10 @@ class AgWrapApp(App[None]):
         self._diff_fullscreen: bool = False
         self._diff_user_dismissed: bool = False
         self._diff_user_pinned: bool = False
+        self._checklist_open: bool = False
+        self._checklist_fullscreen: bool = False
+        self._checklist_items: list[ChecklistItem] = []
+        self._checklist_mtime: float = 0.0
         self._last_diff_fp: str = ""
         self._banner_tick: int = 0
         self._banner_timer: Timer | None = None
@@ -406,6 +421,24 @@ class AgWrapApp(App[None]):
                         id="diff-hints",
                         markup=False,
                     )
+            with ChecklistPane(id="checklist-pane"):
+                yield Static("◈ Checklist", id="checklist-header", markup=False)
+                yield Input(
+                    id="checklist-input",
+                    placeholder="New task (Enter save, Esc cancel)...",
+                    compact=True,
+                )
+                yield Static(
+                    "No tasks yet.\nPress 'a' to add a task or ask the agent.",
+                    id="checklist-empty",
+                    markup=False,
+                )
+                yield ListView(id="checklist-list")
+                yield Static(
+                    "a add · space toggle · e edit · m state · d del · J/K move · s send · f full · Esc",
+                    id="checklist-hints",
+                    markup=False,
+                )
         with Vertical(id="command-dock"):
             yield Static("", id="suggestions")
             with Horizontal(id="prompt-row"):
@@ -418,6 +451,8 @@ class AgWrapApp(App[None]):
 
     async def on_mount(self) -> None:
         self._apply_diff_state(open=False, fullscreen=False)
+        self._apply_checklist_state(open=False, fullscreen=False)
+        await self._reload_checklist_from_disk(force=True)
         await self.refresh_git_state(force=True)
         self._workspace_files = await list_workspace_files(self._active_cwd())
         self._poll_timer = self.set_interval(3.0, self._periodic_git_poll)
@@ -711,6 +746,21 @@ class AgWrapApp(App[None]):
         if kind == "git_hint":
             if session.id == self._active_session_id:
                 self.call_later(self.refresh_git_state, True, True)
+            return
+
+        if kind == "checklist":
+            if session.pending_checklist_updates:
+                events_to_apply = list(session.pending_checklist_updates)
+                session.pending_checklist_updates.clear()
+                self.run_worker(
+                    self._apply_agent_checklist_events(session.cwd, events_to_apply),
+                    exclusive=False,
+                )
+            return
+
+        if kind == "checklist_sync":
+            if session.id == self._active_session_id:
+                self.run_worker(self._reload_checklist_from_disk(), exclusive=False)
             return
 
         if kind == "turn_done" and session.id in self._pending_mark_done_sessions:
@@ -1671,6 +1721,24 @@ class AgWrapApp(App[None]):
                 self._apply_diff_state(open=False, fullscreen=False)
             else:
                 self.action_toggle_diff()
+        elif cmd in (":checklist", ":tasks"):
+            lower_arg = arg.strip().lower()
+            if lower_arg in ("full", "fullscreen"):
+                self._apply_checklist_state(open=True, fullscreen=True)
+            elif lower_arg in ("open", "split"):
+                self._apply_checklist_state(open=True, fullscreen=False)
+            elif lower_arg in ("off", "hide", "close"):
+                self._apply_checklist_state(open=False, fullscreen=False)
+            elif lower_arg.startswith("add "):
+                title = " ".join(arg.strip()[4:].split()).strip()
+                if title:
+                    await self._add_checklist_item(title)
+                    if not self._checklist_open:
+                        self._apply_checklist_state(open=True, fullscreen=False)
+            elif lower_arg == "send":
+                await self._send_checklist_to_agent()
+            else:
+                self.action_toggle_checklist()
         elif cmd == ":screensaver":
             self._handle_screensaver_cmd(arg)
         elif cmd in (":quit", ":q", ":exit"):
@@ -1789,9 +1857,18 @@ class AgWrapApp(App[None]):
 
         stream_pane = self.query_one("#stream-pane", Vertical)
         diff_pane = self.query_one("#diff-pane", DiffExplorerPane)
+        checklist_pane = self.query_one("#checklist-pane", ChecklistPane)
+
+        if self._diff_open and self._checklist_open:
+            if self._diff_fullscreen or self._checklist_fullscreen or self.size.width < 130:
+                self._checklist_open = False
+                self._checklist_fullscreen = False
+                checklist_pane.add_class("hidden")
+                checklist_pane.remove_class("fullscreen")
 
         if not self._diff_open:
-            stream_pane.remove_class("hidden")
+            if not self._checklist_fullscreen:
+                stream_pane.remove_class("hidden")
             diff_pane.add_class("hidden")
             diff_pane.remove_class("fullscreen")
         elif self._diff_fullscreen:
@@ -1822,6 +1899,213 @@ class AgWrapApp(App[None]):
             self._diff_user_pinned = True
             self._diff_user_dismissed = False
             self._apply_diff_state(open=True, fullscreen=False)
+
+    def _checklist_focused(self) -> bool:
+        focused = self.focused
+        panes = self.query("#checklist-pane")
+        if not panes:
+            return False
+        return focused is not None and panes.first() in focused.ancestors_with_self
+
+    def _apply_checklist_state(self, *, open: bool, fullscreen: bool) -> None:
+        self._checklist_open = open
+        self._checklist_fullscreen = open and fullscreen
+
+        stream_pane = self.query_one("#stream-pane", Vertical)
+        diff_pane = self.query_one("#diff-pane", DiffExplorerPane)
+        checklist_pane = self.query_one("#checklist-pane", ChecklistPane)
+
+        if self._checklist_open and self._diff_open:
+            if self._checklist_fullscreen or self._diff_fullscreen or self.size.width < 130:
+                self._diff_open = False
+                self._diff_fullscreen = False
+                diff_pane.add_class("hidden")
+                diff_pane.remove_class("fullscreen")
+
+        if not self._checklist_open:
+            if not self._diff_fullscreen:
+                stream_pane.remove_class("hidden")
+            checklist_pane.add_class("hidden")
+            checklist_pane.remove_class("fullscreen")
+        elif self._checklist_fullscreen:
+            stream_pane.add_class("hidden")
+            checklist_pane.remove_class("hidden")
+            checklist_pane.add_class("fullscreen")
+            self.query_one("#checklist-list", ListView).focus()
+        else:
+            stream_pane.remove_class("hidden")
+            checklist_pane.remove_class("hidden")
+            checklist_pane.remove_class("fullscreen")
+
+        self._update_banner()
+        if self._checklist_open and not self._unmounting and self.is_running:
+            self.run_worker(self._reload_checklist_from_disk(), exclusive=False)
+
+    def action_toggle_checklist(self) -> None:
+        if self._checklist_open:
+            self._apply_checklist_state(open=False, fullscreen=False)
+            self.query_one("#command-input", CommandInput).focus()
+        else:
+            self._apply_checklist_state(open=True, fullscreen=False)
+            if not self._unmounting and self.is_running:
+                self.query_one("#checklist-list", ListView).focus()
+
+    async def _render_checklist(self, selected_index: int | None = None) -> None:
+        if self._unmounting or not self.is_running:
+            return
+        panes = self.query("#checklist-pane")
+        if not panes:
+            return
+        await panes.first(ChecklistPane).render_items(
+            self._checklist_items, selected_index=selected_index
+        )
+
+    async def _save_and_render_checklist(self, selected_index: int | None = None) -> None:
+        path = checklist_file_for_cwd(self._active_cwd())
+        save_checklist(path, self._checklist_items)
+        try:
+            self._checklist_mtime = path.stat().st_mtime
+        except OSError:
+            self._checklist_mtime = 0.0
+        await self._render_checklist(selected_index=selected_index)
+
+    async def _reload_checklist_from_disk(self, *, force: bool = False) -> None:
+        path = checklist_file_for_cwd(self._active_cwd())
+        try:
+            mtime = path.stat().st_mtime if path.is_file() else 0.0
+        except OSError:
+            mtime = 0.0
+        if not force and mtime == self._checklist_mtime:
+            return
+        self._checklist_mtime = mtime
+        self._checklist_items = load_checklist(path)
+        await self._render_checklist()
+
+    async def _apply_agent_checklist_events(self, session_cwd: Path, events_list: list[Any]) -> None:
+        path = checklist_file_for_cwd(session_cwd)
+        current = (
+            list(self._checklist_items)
+            if session_cwd.resolve() == self._active_cwd().resolve()
+            else load_checklist(path)
+        )
+        for ev in events_list:
+            current = apply_agent_checklist_update(
+                current,
+                mode=getattr(ev, "mode", "replace"),
+                raw_items=getattr(ev, "items", []) or [],
+            )
+        save_checklist(path, current)
+        if session_cwd.resolve() == self._active_cwd().resolve():
+            self._checklist_items = current
+            try:
+                self._checklist_mtime = path.stat().st_mtime
+            except OSError:
+                self._checklist_mtime = 0.0
+            await self._render_checklist()
+
+    async def _add_checklist_item(self, title: str) -> None:
+        import uuid
+
+        self._checklist_items.append(
+            ChecklistItem(
+                id=uuid.uuid4().hex[:8],
+                title=title,
+                status="pending",
+                owner="user",
+            )
+        )
+        await self._save_and_render_checklist(selected_index=len(self._checklist_items) - 1)
+
+    async def _send_checklist_to_agent(self) -> None:
+        sess = self.active_session
+        if sess is None:
+            self._write_wrapper_note("No active session.", error=True)
+            return
+        path = checklist_file_for_cwd(self._active_cwd())
+        save_checklist(path, self._checklist_items)
+        prompt = format_checklist_for_agent(self._checklist_items, path)
+        await sess.send_user_input(prompt)
+        self.query_one("#command-input", CommandInput).focus()
+
+    async def on_checklist_pane_toggle_item_requested(
+        self, event: ChecklistPane.ToggleItemRequested
+    ) -> None:
+        if 0 <= event.index < len(self._checklist_items):
+            item = self._checklist_items[event.index]
+            item.status = "pending" if item.status == "done" else "done"
+            await self._save_and_render_checklist(selected_index=event.index)
+
+    async def on_checklist_pane_cycle_item_requested(
+        self, event: ChecklistPane.CycleItemRequested
+    ) -> None:
+        order = ("pending", "in_progress", "done", "skipped")
+        if 0 <= event.index < len(self._checklist_items):
+            item = self._checklist_items[event.index]
+            nxt = order[(order.index(item.status) + 1) % len(order)] if item.status in order else "pending"
+            item.status = nxt  # type: ignore[assignment]
+            await self._save_and_render_checklist(selected_index=event.index)
+
+    async def on_checklist_pane_add_item_requested(
+        self, event: ChecklistPane.AddItemRequested
+    ) -> None:
+        await self._add_checklist_item(event.title)
+
+    async def on_checklist_pane_edit_item_requested(
+        self, event: ChecklistPane.EditItemRequested
+    ) -> None:
+        if 0 <= event.index < len(self._checklist_items):
+            self._checklist_items[event.index].title = event.title
+            await self._save_and_render_checklist(selected_index=event.index)
+
+    async def on_checklist_pane_delete_item_requested(
+        self, event: ChecklistPane.DeleteItemRequested
+    ) -> None:
+        if 0 <= event.index < len(self._checklist_items):
+            self._checklist_items.pop(event.index)
+            nxt_idx = min(event.index, len(self._checklist_items) - 1) if self._checklist_items else 0
+            await self._save_and_render_checklist(selected_index=nxt_idx)
+
+    async def on_checklist_pane_move_item_requested(
+        self, event: ChecklistPane.MoveItemRequested
+    ) -> None:
+        i = event.index
+        j = i + event.delta
+        if 0 <= i < len(self._checklist_items) and 0 <= j < len(self._checklist_items):
+            self._checklist_items[i], self._checklist_items[j] = (
+                self._checklist_items[j],
+                self._checklist_items[i],
+            )
+            await self._save_and_render_checklist(selected_index=j)
+
+    async def on_checklist_pane_clear_done_requested(
+        self, _event: ChecklistPane.ClearDoneRequested
+    ) -> None:
+        self._checklist_items = [
+            it for it in self._checklist_items if it.status not in ("done", "skipped")
+        ]
+        await self._save_and_render_checklist(selected_index=0)
+
+    async def on_checklist_pane_clear_all_requested(
+        self, _event: ChecklistPane.ClearAllRequested
+    ) -> None:
+        self._checklist_items = []
+        await self._save_and_render_checklist(selected_index=0)
+
+    async def on_checklist_pane_send_checklist_requested(
+        self, _event: ChecklistPane.SendChecklistRequested
+    ) -> None:
+        await self._send_checklist_to_agent()
+
+    def on_checklist_pane_fullscreen_toggle_requested(
+        self, _event: ChecklistPane.FullscreenToggleRequested
+    ) -> None:
+        self._apply_checklist_state(open=True, fullscreen=not self._checklist_fullscreen)
+
+    def on_checklist_pane_exit_checklist_requested(
+        self, _event: ChecklistPane.ExitChecklistRequested
+    ) -> None:
+        self._apply_checklist_state(open=False, fullscreen=False)
+        self.query_one("#command-input", CommandInput).focus()
 
     def action_open_sessions(self) -> None:
         if isinstance(self.screen, SessionsModal):
@@ -2061,7 +2345,7 @@ class AgWrapApp(App[None]):
         )
 
     def action_handle_escape(self) -> None:
-        if self._diff_focused():
+        if self._diff_focused() or self._checklist_focused():
             return
         sess = self.active_session
         inp = self.query_one("#command-input", CommandInput)
@@ -2661,12 +2945,15 @@ class AgWrapApp(App[None]):
         inp = self.query_one("#command-input", CommandInput)
         file_list = self.query_one("#file-list", ListView)
         diff_view = self.query_one("#diff-view", RichLog)
+        checklist_list = self.query_one("#checklist-list", ListView)
 
         order = []
-        if not self._diff_fullscreen:
+        if not self._diff_fullscreen and not self._checklist_fullscreen:
             order.append(inp)
         if self._diff_open:
             order.extend([file_list, diff_view])
+        if self._checklist_open:
+            order.append(checklist_list)
 
         if not order:
             inp.focus()
