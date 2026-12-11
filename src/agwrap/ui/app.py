@@ -799,6 +799,8 @@ class AgWrapApp(App[None]):
                 raw_text=session.last_usage_raw,
             )
             self._update_banner()
+        elif kind == "usage_request":
+            self.run_worker(self._append_live_usage_card(session), exclusive=False)
 
         if session.id != self._active_session_id:
             if kind == "turn_done":
@@ -1039,7 +1041,13 @@ class AgWrapApp(App[None]):
         adapter_name = sess.adapter.name if sess else (
             self._initial_adapter.name if self._initial_adapter else "claude"
         )
-        await self._usage_tracker.refresh_async(adapter_name)
+        agy_cmd = _derive_agy_base_cmd(sess.cmd) if sess and adapter_name == "agy" else None
+        agy_cwd = sess.cwd if sess else None
+        await self._usage_tracker.refresh_async(
+            adapter_name,
+            agy_cmd=agy_cmd,
+            agy_cwd=agy_cwd,
+        )
         if not self._unmounting:
             self._update_banner()
 
@@ -1620,6 +1628,28 @@ class AgWrapApp(App[None]):
             preview = item.splitlines()[0][:80]
             self._write_wrapper_note(f"  [{idx}] {preview}")
 
+    async def _append_live_usage_card(self, sess: AgentSession, title: str | None = None) -> None:
+        if self._unmounting:
+            return
+        adapter_name = sess.adapter.name
+        agy_cmd = _derive_agy_base_cmd(sess.cmd) if adapter_name == "agy" else None
+        await self._usage_tracker.refresh_async(
+            adapter_name,
+            agy_cmd=agy_cmd,
+            agy_cwd=sess.cwd,
+            force=True,
+        )
+        if self._unmounting:
+            return
+        quotas_data = self._usage_tracker.export_quotas_data(adapter_name)
+        card_title = title or (
+            "Claude Code Usage"
+            if adapter_name == "claude"
+            else f"{sess.adapter.display_name} Usage"
+        )
+        sess.append_usage_card(title=card_title, data=quotas_data or None)
+        self._update_banner()
+
     async def _show_usage_card(self) -> None:
         sess = self.active_session
         if sess is None:
@@ -1628,7 +1658,7 @@ class AgWrapApp(App[None]):
         if sess.adapter.name == "agy":
             await sess.send_user_input("/usage")
         else:
-            sess.append_usage_card(title="Claude Code Usage")
+            await self._append_live_usage_card(sess, title="Claude Code Usage")
 
     async def _dispatch_wrapper_command(self, raw: str) -> None:
         parts = raw.split(maxsplit=1)

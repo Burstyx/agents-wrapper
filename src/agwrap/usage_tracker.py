@@ -81,11 +81,40 @@ class UsageTracker:
         self._quotas_by_adapter: dict[str, list[QuotaEntry]] = {}
         self._cache_ts: float = 0.0
         self._oauth_ts: float = 0.0
+        self._agy_quota_ts: float = 0.0
         self._cached_totals: dict[str, UsageTotals] = {}
         self._refreshing: bool = False
 
     def invalidate_cache(self) -> None:
         self._cache_ts = 0.0
+
+    def export_quotas_data(self, adapter: str) -> list[dict[str, Any]]:
+        """Return cached QuotaEntry list as dicts suitable for render_usage_card(data=...)."""
+        key = (adapter or "claude").strip().lower()
+        return [
+            {
+                "label": q.label,
+                "remaining_pct": q.remaining_pct,
+                "reset_label": q.reset_label,
+                "detail": q.detail,
+            }
+            for q in (self._quotas_by_adapter.get(key) or [])
+        ]
+
+    @staticmethod
+    def _format_reset_iso(raw: str) -> str:
+        ts = _parse_iso_ts(raw)
+        if ts is None:
+            return raw.strip()
+        delta = max(0, int(ts - time.time()))
+        days, rem = divmod(delta, 86400)
+        hours, rem = divmod(rem, 3600)
+        mins = rem // 60
+        if days > 0:
+            return f"reset in {days}d{hours}h"
+        if hours > 0:
+            return f"reset in {hours}h{mins:02d}m"
+        return f"reset in {max(1, mins)}m"
 
     def _fetch_claude_oauth_quotas(self) -> list[QuotaEntry]:
         """Fetch real 5h & 7d utilization from Claude Code OAuth credentials if present."""
@@ -108,7 +137,6 @@ class UsageTracker:
             return []
         expires_at = oauth.get("expiresAt")
         if isinstance(expires_at, (int, float)) and expires_at > 0:
-            # expiresAt in Claude credentials is ms epoch
             exp_s = float(expires_at) / 1000.0 if expires_at > 1e12 else float(expires_at)
             if exp_s < time.time():
                 return []
@@ -141,18 +169,56 @@ class UsageTracker:
                 continue
             used = max(0.0, min(100.0, float(util)))
             reset_raw = str(bucket.get("resets_at") or "").strip()
+            reset_lbl = self._format_reset_iso(reset_raw) if reset_raw else ""
             entries.append(
                 QuotaEntry(
                     label=label,
                     remaining_pct=max(0.0, 100.0 - used),
-                    reset_label=reset_raw,
+                    reset_label=reset_lbl,
+                    detail=f"{int(round(used))}% used",
                 )
             )
         return entries
 
-    async def refresh_async(self, adapter: str) -> None:
-        """Refresh usage totals and live OAuth quotas off the main event loop thread."""
-        if self._refreshing:
+    def _fetch_agy_cli_quotas(self, agy_cmd: list[str], cwd: Path | None = None) -> list[QuotaEntry]:
+        """Fetch live Antigravity model quotas via `agy usage --json` off-thread."""
+        import subprocess
+
+        if not agy_cmd:
+            return []
+        for args in ([*agy_cmd, "usage", "--json"], [*agy_cmd, "usage"]):
+            try:
+                res = subprocess.run(
+                    args,
+                    cwd=cwd,
+                    capture_output=True,
+                    text=True,
+                    timeout=6.0,
+                )
+            except Exception:
+                continue
+            out = (res.stdout or "").strip()
+            if res.returncode != 0 or not out:
+                continue
+            try:
+                parsed = json.loads(out)
+                entries, _ = parse_usage_data(data=parsed, raw_text=out)
+            except json.JSONDecodeError:
+                entries, _ = parse_usage_data(raw_text=out)
+            if entries:
+                return entries
+        return []
+
+    async def refresh_async(
+        self,
+        adapter: str,
+        *,
+        agy_cmd: list[str] | None = None,
+        agy_cwd: Path | None = None,
+        force: bool = False,
+    ) -> None:
+        """Refresh usage totals and live OAuth/sidecar quotas off the main event loop thread."""
+        if self._refreshing and not force:
             return
         self._refreshing = True
         try:
@@ -161,11 +227,18 @@ class UsageTracker:
             key = (adapter or "claude").strip().lower()
             await run_bg(self.get_totals, key)
             now = time.monotonic()
-            if key == "claude" and (now - self._oauth_ts >= 60.0):
+            if key == "claude" and (force or self._oauth_ts == 0.0 or (now - self._oauth_ts >= 60.0)):
                 self._oauth_ts = now
                 quotas = await run_bg(self._fetch_claude_oauth_quotas)
                 if quotas:
                     self._quotas_by_adapter["claude"] = quotas
+            elif key == "agy" and agy_cmd and (
+                force or self._agy_quota_ts == 0.0 or (now - self._agy_quota_ts >= 120.0)
+            ):
+                self._agy_quota_ts = now
+                quotas = await run_bg(self._fetch_agy_cli_quotas, agy_cmd, agy_cwd)
+                if quotas:
+                    self._quotas_by_adapter["agy"] = quotas
         finally:
             self._refreshing = False
 
@@ -427,8 +500,15 @@ class UsageTracker:
                 active_q = min(enabled, key=lambda q: q.remaining_pct) if enabled else quotas[0]
 
             q_pct = int(round(active_q.remaining_pct))
-            out.append(f"q {q_pct}%", style="#a1a1aa")
-            out.append(" · ", style="#3f3f46")
+            q_style = (
+                "bold #f87171"
+                if q_pct <= 10
+                else ("bold #fbbf24" if q_pct <= 25 else "#a1a1aa")
+            )
+            out.append("q ", style=q_style)
+            out.append_text(self._weekly_bar_text(float(q_pct), invert_severity=False, width=4))
+            out.append(f" {q_pct}%", style=q_style)
+            return out
 
         totals = self.get_totals(key, now=now)
         short_tok_str = _format_compact_tokens(totals.short_tokens) if totals.short_tokens > 0 else "0"

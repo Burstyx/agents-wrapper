@@ -620,7 +620,10 @@ class AgentSession:
 
         if head == "/usage" and self.adapter.name == "claude":
             self.append_user_echo(text)
-            self.append_usage_card(title="Claude Code Usage")
+            if self._on_update is not None:
+                self._emit("usage_request")
+            else:
+                self.append_usage_card(title="Claude Code Usage")
             return
 
         if head == "/status":
@@ -638,7 +641,10 @@ class AgentSession:
                 f"· state={self.state.value} · model={self.model or 'default'} · mode={self.permission_mode}"
                 f"{ctx_part}{eco_part}{wt_part}"
             )
-            self.append_usage_card(title=f"{self.adapter.display_name} · Status & Quotas")
+            if self._on_update is not None:
+                self._emit("usage_request")
+            else:
+                self.append_usage_card(title=f"{self.adapter.display_name} · Status & Quotas")
             return
 
         is_agy_sidecar = self.adapter.name == "agy" and head in AGY_SIDECAR_COMMANDS

@@ -3662,6 +3662,94 @@ async def test_stream_selection_code_block_copy_and_full_paths_prompt(
         assert extracted[0] == "echo hello_world"
 
 
+@pytest.mark.asyncio
+async def test_banner_and_usage_card_show_real_quotas(tmp_path, monkeypatch) -> None:
+    from agwrap.usage_tracker import QuotaEntry, UsageTracker
+
+    tracker = UsageTracker()
+    tracker.update_quota_snapshot(
+        "agy",
+        data=[
+            {
+                "label": "Gemini 2.5 Pro",
+                "remaining_pct": 65.0,
+                "reset_label": "reset in 2d4h",
+            },
+            {
+                "label": "Claude 4 Sonnet",
+                "remaining_pct": 30.0,
+                "reset_label": "reset in 4h10m",
+            },
+        ],
+    )
+    banner_agy = tracker.render_banner_usage("agy", model="Gemini 2.5 Pro").plain
+    assert "q " in banner_agy
+    assert "65%" in banner_agy
+    assert "▰" in banner_agy
+
+    claude_quotas = [
+        QuotaEntry(
+            label="5h Session",
+            remaining_pct=78.0,
+            reset_label="reset in 2h30m",
+            detail="22% used",
+        ),
+        QuotaEntry(
+            label="7d Weekly",
+            remaining_pct=45.0,
+            reset_label="reset in 4d12h",
+            detail="55% used",
+        ),
+    ]
+    monkeypatch.setattr(
+        UsageTracker,
+        "_fetch_claude_oauth_quotas",
+        lambda self: list(claude_quotas),
+    )
+
+    monkeypatch.setenv("AGWRAP_CONFIG_DIR", str(tmp_path / "cfg"))
+    app = AgWrapApp(
+        adapter=ADAPTERS["claude"],
+        cmd=[sys.executable, "-c", "import sys; sys.stdin.read()"],
+        cwd=tmp_path,
+        open_launcher=False,
+    )
+    async with app.run_test(size=(110, 30)) as pilot:
+        await _wait_until(lambda: app.active_session is not None, timeout=3.0)
+        sess = app.active_session
+        assert sess is not None
+        sess.context_tokens = 40_000
+        sess.context_window = 200_000
+
+        await sess.send_user_input("/usage")
+
+        stream = app.query_one("#agent-stream", AtmosphericRichLog)
+        await _wait_until(
+            lambda: any("5h Session" in strip.text for strip in stream.lines),
+            timeout=3.0,
+        )
+        stream_text = "\n".join(strip.text for strip in stream.lines)
+        assert "Context" in stream_text
+        assert "20%" in stream_text
+        assert "5h Session" in stream_text
+        assert "78%" in stream_text
+        assert "7d Weekly" in stream_text
+        assert "45%" in stream_text
+
+        from io import StringIO
+        from rich.console import Console
+
+        buf = StringIO()
+        Console(file=buf, width=140, no_color=True).print(
+            app.query_one("#status-banner", Static).content
+        )
+        banner_text = buf.getvalue()
+        assert "5h 22%" in banner_text
+        assert "7d " in banner_text
+        assert "55%" in banner_text
+
+
+
 
 
 
