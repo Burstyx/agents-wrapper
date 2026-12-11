@@ -50,6 +50,7 @@ from agwrap.transports import build_agy_argv, build_claude_argv
 from agwrap.ui.app import AgWrapApp, OBSIDIAN_THEME
 from agwrap.ui.ascii_fx import (
     AtmosphericRichLog,
+    extract_file_path_at,
     render_ascii_cells,
     render_ascii_frame,
     render_blended_cells,
@@ -65,6 +66,7 @@ from agwrap.ui.widgets import (
     DiffCommentModal,
     DiffExplorerPane,
     FileChangeItem,
+    FileViewerModal,
     LauncherItem,
     PermissionModal,
     PermissionModeModal,
@@ -3051,4 +3053,69 @@ async def test_ux_turn_boundaries_drafts_copy_and_navigation(
         await _wait_until(lambda: s2.title == "MyRenamedSession", timeout=4.0)
         assert "MyRenamedSession" in _banner_text(app.query_one("#status-banner", StatusBanner))
         assert "Session renamed to 'MyRenamedSession'." in _stream_text(stream)
+
+
+async def test_ctrl_click_file_viewer_fullscreen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg_dir = tmp_path / "cfg"
+    monkeypatch.setenv("AGWRAP_CONFIG_DIR", str(cfg_dir))
+
+    target = tmp_path / "src" / "example.py"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("def hello():\n    return 'world'\n", encoding="utf-8")
+
+    # Unit check on extract_file_path_at
+    assert extract_file_path_at("Check `src/example.py:2` for details", 12) == ("src/example.py", 2)
+    assert extract_file_path_at("No path here 1.2.3", 5) is None
+
+    fake_script = tmp_path / "fake_claude.py"
+    fake_script.write_text(
+        "import json, sys\n"
+        "print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': 'fv1111'}), flush=True)\n"
+        "for raw in sys.stdin:\n"
+        "    if not raw.strip(): continue\n"
+        "    print(json.dumps({'type': 'assistant', 'message': {'id': 'm1', 'role': 'assistant', 'content': [{'type': 'text', 'text': 'See src/example.py:2'}]}}), flush=True)\n"
+        "    print(json.dumps({'type': 'result', 'subtype': 'success', 'total_cost_usd': 0.01, 'usage': {'input_tokens': 10, 'output_tokens': 5}}), flush=True)\n",
+        encoding="utf-8",
+    )
+
+    app = AgWrapApp(
+        adapter=ADAPTERS["claude"],
+        cmd=[sys.executable, str(fake_script)],
+        cwd=tmp_path,
+        open_launcher=False,
+    )
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        stream = app.query_one("#agent-stream", AtmosphericRichLog)
+        cmd_input = app.query_one("#command-input", CommandInput)
+        await _wait_until(lambda: app.active_session is not None, timeout=4.0)
+
+        cmd_input.focus()
+        cmd_input.value = "where is hello?"
+        await pilot.press("enter")
+        await _wait_until(lambda: "src/example.py:2" in _stream_text(stream), timeout=4.0)
+
+        # Simulate Ctrl+Click on the file path in the stream
+        stream.post_message(AtmosphericRichLog.FilePathClicked("src/example.py", 2))
+        await _wait_until(lambda: isinstance(app.screen, FileViewerModal), timeout=4.0)
+        title_txt = str(app.screen.query_one("#file-viewer-title", Static).render())
+        assert "src/example.py" in title_txt
+        assert "line 2" in title_txt
+        viewer_log = app.screen.query_one("#file-viewer-log", RichLog)
+        assert "def hello():" in _stream_text(viewer_log)
+
+        # Escape exits back to main view
+        await pilot.press("escape")
+        await _wait_until(lambda: not isinstance(app.screen, FileViewerModal), timeout=4.0)
+
+        # :view command also opens FileViewerModal
+        cmd_input.focus()
+        cmd_input.value = ":view src/example.py"
+        await pilot.press("enter")
+        await _wait_until(lambda: isinstance(app.screen, FileViewerModal), timeout=4.0)
+        await pilot.press("escape")
+        await _wait_until(lambda: not isinstance(app.screen, FileViewerModal), timeout=4.0)
+
 

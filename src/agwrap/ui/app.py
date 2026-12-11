@@ -56,6 +56,7 @@ from agwrap.ui.widgets import (
     DiffCommentModal,
     DiffExplorerPane,
     FileChangeItem,
+    FileViewerModal,
     HairlineScrollBarRender,
     PermissionModal,
     PermissionModeModal,
@@ -1457,6 +1458,11 @@ class AgWrapApp(App[None]):
             self.action_toggle_session_done()
         elif cmd == ":copy":
             self._copy_last(code_only=(arg.lower() in ("code", "block")))
+        elif cmd in (":view", ":open"):
+            if not arg:
+                self._write_wrapper_note("Usage: :view <path[:line]>", error=True)
+            else:
+                self._open_file_viewer_from_raw(arg)
         elif cmd == ":worktree":
             await self._handle_worktree_cmd(arg)
         elif cmd == ":notify":
@@ -2596,6 +2602,60 @@ class AgWrapApp(App[None]):
             stream.scroll_to(y=next_targets[0], animate=False)
         else:
             stream.scroll_end(animate=False)
+
+    def on_atmospheric_rich_log_file_path_clicked(
+        self, event: AtmosphericRichLog.FilePathClicked
+    ) -> None:
+        self._open_file_viewer_from_raw(event.raw_path, line_number=event.line_number)
+
+    def _resolve_clicked_file(self, raw_path: str) -> Path | None:
+        cleaned = raw_path.strip().strip("`'\"()[]<>.,;")
+        if not cleaned:
+            return None
+        candidates: list[str] = [cleaned]
+        if cleaned.startswith(("a/", "b/")):
+            candidates.append(cleaned[2:])
+        for cand in candidates:
+            p = Path(cand).expanduser()
+            if p.is_absolute():
+                if p.is_file():
+                    return p.resolve()
+            else:
+                for base in (self._active_cwd(), self.cwd):
+                    joined = (base / p).resolve()
+                    if joined.is_file():
+                        return joined
+        return None
+
+    def _open_file_viewer_from_raw(
+        self,
+        raw_spec: str,
+        *,
+        line_number: int | None = None,
+    ) -> None:
+        raw_path = raw_spec.strip()
+        if line_number is None:
+            m = re.search(r":(\d+)(?:[-:]\d+)?$", raw_path)
+            if m:
+                line_number = int(m.group(1))
+                raw_path = raw_path[: m.start()]
+        resolved = self._resolve_clicked_file(raw_path)
+        if resolved is None:
+            self._write_wrapper_note(f"File not found: {raw_path}", error=True)
+            return
+        try:
+            display_path = str(resolved.relative_to(self._active_cwd()))
+        except ValueError:
+            display_path = str(resolved)
+
+        def _on_close(_res: None) -> None:
+            if not self._unmounting and not self._diff_open:
+                self.query_one("#command-input", CommandInput).focus()
+
+        self.push_screen(
+            FileViewerModal(resolved, display_path=display_path, line_number=line_number),
+            _on_close,
+        )
 
     async def action_quit(self) -> None:
         self._unmounting = True

@@ -2488,7 +2488,7 @@ class CommandInput(TextArea):
             self.post_message(self.Submitted(self, self.text))
             return
 
-        if event.key in ("shift+enter", "ctrl+j", "alt+enter"):
+        if event.key in ("shift+enter", "ctrl+enter", "ctrl+j", "alt+enter"):
             event.prevent_default()
             event.stop()
             self.insert("\n")
@@ -2526,3 +2526,146 @@ class CommandInput(TextArea):
                 self.value = self._draft
             return
         super().action_cursor_down(select=select)
+
+
+class FileViewerModal(ModalScreen[None]):
+    """Fullscreen syntax-highlighted file viewer opened via Ctrl+Click on file paths."""
+
+    BINDINGS = [
+        Binding("escape", "close_viewer", "Close", show=False),
+        Binding("q", "close_viewer", "Close", show=False),
+        Binding("j", "scroll_down", "Down", show=False),
+        Binding("k", "scroll_up", "Up", show=False),
+        Binding("down", "scroll_down", "Down", show=False),
+        Binding("up", "scroll_up", "Up", show=False),
+        Binding("g", "scroll_top", "Top", show=False),
+        Binding("G", "scroll_bottom", "Bottom", show=False),
+        Binding("w", "toggle_wrap", "Wrap", show=False),
+    ]
+
+    def __init__(
+        self,
+        file_path: Path,
+        *,
+        display_path: str | None = None,
+        line_number: int | None = None,
+    ) -> None:
+        super().__init__()
+        self._file_path = file_path
+        self._display_path = display_path or str(file_path)
+        self._line_number = line_number
+        self._word_wrap: bool = False
+        self._code_text: str = ""
+        self._total_lines: int = 0
+        self._truncated: bool = False
+        self._is_binary: bool = False
+        self._error_msg: str | None = None
+        self._lang_name: str = "text"
+
+    def _load_file(self) -> None:
+        from agwrap.git_diff import detect_diff_language
+
+        try:
+            with self._file_path.open("rb") as fh:
+                raw = fh.read(524_288)
+        except OSError as exc:
+            self._error_msg = f"Cannot read file: {exc}"
+            return
+        if b"\x00" in raw[:4096]:
+            self._is_binary = True
+            return
+        text = raw.decode("utf-8", errors="replace")
+        lines = text.splitlines()
+        self._total_lines = len(lines)
+        max_lines = 4000
+        if len(lines) > max_lines:
+            lines = lines[:max_lines]
+            self._truncated = True
+        self._code_text = "\n".join(lines)
+        self._lang_name = detect_diff_language(str(self._file_path)) or "text"
+
+    def compose(self):
+        self._load_file()
+        meta_parts = [f"◈ {self._display_path}", self._lang_name]
+        if self._total_lines:
+            meta_parts.append(f"{self._total_lines} lines")
+        if self._line_number is not None:
+            meta_parts.append(f"line {self._line_number}")
+        if self._truncated:
+            meta_parts.append("truncated at 4000 lines")
+
+        with Vertical(id="file-viewer-dialog"):
+            yield Static("  ·  ".join(meta_parts), id="file-viewer-title", markup=False)
+            yield RichLog(
+                id="file-viewer-log",
+                highlight=False,
+                markup=False,
+                wrap=False,
+                auto_scroll=False,
+            )
+            yield Static(
+                "↑↓/jk scroll · PgUp/PgDn page · g/G top/bottom · w wrap · Esc/q close",
+                classes="modal-hints",
+                markup=False,
+            )
+
+    def _render_file_body(self) -> None:
+        from rich.syntax import Syntax
+
+        log = self.query_one("#file-viewer-log", RichLog)
+        log.clear()
+        if self._error_msg:
+            log.write(Text(self._error_msg, style="bold #f87171"))
+            return
+        if self._is_binary:
+            log.write(Text(f"Binary file: {self._display_path}", style="#71717a"))
+            return
+
+        lexer_name = self._file_path.suffix.lstrip(".").lower() or "text"
+        if not self._code_text:
+            log.write(Text("(empty file)", style="#71717a"))
+            return
+
+        hl_lines = {self._line_number} if self._line_number and self._line_number > 0 else None
+        syntax = Syntax(
+            self._code_text,
+            lexer_name,
+            theme="monokai",
+            background_color="default",
+            line_numbers=True,
+            word_wrap=self._word_wrap,
+            highlight_lines=hl_lines,
+        )
+        log.write(syntax, shrink=False)
+        if self._line_number and self._line_number > 1:
+            target_y = max(0, self._line_number - 6)
+            self.call_after_refresh(lambda: log.scroll_to(y=target_y, animate=False))
+
+    def on_mount(self) -> None:
+        self._render_file_body()
+        self.query_one("#file-viewer-log", RichLog).focus()
+
+    def action_close_viewer(self) -> None:
+        self.dismiss(None)
+
+    def action_scroll_down(self) -> None:
+        log = self.query_one("#file-viewer-log", RichLog)
+        log.scroll_to(y=log.scroll_offset.y + 3, animate=False)
+
+    def action_scroll_up(self) -> None:
+        log = self.query_one("#file-viewer-log", RichLog)
+        log.scroll_to(y=max(0, log.scroll_offset.y - 3), animate=False)
+
+    def action_scroll_top(self) -> None:
+        self.query_one("#file-viewer-log", RichLog).scroll_home(animate=False)
+
+    def action_scroll_bottom(self) -> None:
+        self.query_one("#file-viewer-log", RichLog).scroll_end(animate=False)
+
+    def action_toggle_wrap(self) -> None:
+        self._word_wrap = not self._word_wrap
+        log = self.query_one("#file-viewer-log", RichLog)
+        prev_y = log.scroll_offset.y
+        self._render_file_body()
+        self.call_after_refresh(lambda: log.scroll_to(y=prev_y, animate=False))
+

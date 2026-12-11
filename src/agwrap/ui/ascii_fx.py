@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import math
+import re
 from functools import lru_cache
 
 from rich.cells import cell_len
 from rich.segment import Segment
 from rich.style import Style
 from rich.text import Text
+from textual import events
+from textual.message import Message
 from textual.strip import Strip
 from textual.timer import Timer
 from textual.widgets import RichLog
@@ -545,3 +548,71 @@ class AtmosphericRichLog(RichLog):
                 out.append(Segment(ch, seg_style))
 
         return Strip(out, width).simplify().apply_style(self.rich_style)
+
+    class FilePathClicked(Message):
+        """Posted when the user Ctrl+Clicks on a file path inside the stream."""
+
+        def __init__(self, raw_path: str, line_number: int | None = None) -> None:
+            self.raw_path = raw_path
+            self.line_number = line_number
+            super().__init__()
+
+    def on_click(self, event: events.Click) -> None:
+        if not event.ctrl:
+            return
+        offset = event.get_content_offset(self)
+        if offset is None:
+            return
+        line_idx = int(offset.y + self.scroll_offset.y)
+        col = int(offset.x + self.scroll_offset.x)
+        if not (0 <= line_idx < len(self.lines)):
+            return
+        line_text = self.lines[line_idx].text
+        hit = extract_file_path_at(line_text, col)
+        if hit is not None:
+            raw_path, line_num = hit
+            event.stop()
+            self.post_message(self.FilePathClicked(raw_path, line_num))
+
+
+_PATH_TOKEN_RE = re.compile(
+    r"(?:[A-Za-z]:)?(?:~|\.{1,2}|/)?(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.[A-Za-z0-9_+-]{1,12}(?::\d+(?:[-:]\d+)?)?(?:#L\d+(?:-L?\d+)?)?"
+)
+
+
+def extract_file_path_at(line_text: str, col: int) -> tuple[str, int | None] | None:
+    """Extract (file_path, optional_line_number) around column `col` in a rendered line."""
+    if not line_text:
+        return None
+    matches: list[tuple[int, int, str, int | None]] = []
+    for m in _PATH_TOKEN_RE.finditer(line_text):
+        raw = m.group(0).strip("`'\"()[]<>.,;")
+        if not raw or raw.startswith(("http://", "https://", "mailto:")):
+            continue
+        # Skip version numbers like 1.2.3 or decimals
+        if re.fullmatch(r"\d+(?:\.\d+)+", raw):
+            continue
+        line_num: int | None = None
+        hash_m = re.search(r"#L(\d+)(?:-L?\d+)?$", raw)
+        if hash_m:
+            line_num = int(hash_m.group(1))
+            raw = raw[: hash_m.start()]
+        else:
+            colon_m = re.search(r":(\d+)(?:[-:]\d+)?$", raw)
+            if colon_m:
+                line_num = int(colon_m.group(1))
+                raw = raw[: colon_m.start()]
+        if raw:
+            matches.append((m.start(), m.end(), raw, line_num))
+
+    if not matches:
+        return None
+    for start, end, raw, line_num in matches:
+        if start - 1 <= col <= end + 1:
+            return raw, line_num
+    if len(matches) == 1:
+        _, _, raw, line_num = matches[0]
+        return raw, line_num
+    # Pick closest match
+    best = min(matches, key=lambda item: min(abs(col - item[0]), abs(col - item[1])))
+    return best[2], best[3]
