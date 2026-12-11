@@ -28,7 +28,7 @@ class AgentAdapter:
     commands: list[AgentCommand] = field(default_factory=list)
     transport: str = "claude-stream"
     permission_modes: tuple[str, ...] = ()
-    default_permission_mode: str = "default"
+    default_permission_mode: str = "auto"
     file_change_keywords: tuple[str, ...] = (
         "modified",
         "created",
@@ -50,8 +50,8 @@ ADAPTERS: dict[str, AgentAdapter] = {
         display_name="Claude Code",
         default_cmd=["claude"],
         transport="claude-stream",
-        permission_modes=("default", "acceptEdits", "plan", "auto", "bypassPermissions"),
-        default_permission_mode="default",
+        permission_modes=("auto", "default", "acceptEdits", "plan", "bypassPermissions"),
+        default_permission_mode="auto",
         commands=[
             AgentCommand("/help", "Show Claude Code help"),
             AgentCommand("/clear", "Clear conversation and start fresh"),

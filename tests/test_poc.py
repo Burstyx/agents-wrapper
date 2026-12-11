@@ -2962,8 +2962,8 @@ async def test_agent_launcher_mode_picker_and_persistence(
         mode_bar = app.screen.query_one("#launcher-mode-bar", Static)
         assert "Auto-edit" in str(mode_bar.render())
 
-        # Press '2' to pick acceptEdits directly, then Enter to launch
-        await pilot.press("2")
+        # Press '3' to pick acceptEdits directly, then Enter to launch
+        await pilot.press("3")
         await pilot.pause()
         assert "acceptEdits" in str(app.screen.query_one("#launcher-config-line").render())
         await pilot.press("enter")
