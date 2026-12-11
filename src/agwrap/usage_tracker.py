@@ -84,6 +84,7 @@ class UsageTracker:
 
     def __init__(self) -> None:
         self._quotas_by_adapter: dict[str, list[QuotaEntry]] = {}
+        self.quota_error: dict[str, str] = {}
         self._cache_ts: float = 0.0
         self._oauth_ts: float = 0.0
         self._agy_quota_ts: float = 0.0
@@ -133,7 +134,11 @@ class UsageTracker:
                     "remaining_pct": max(0.0, 100.0 - used),
                     "reset_label": "",
                     "detail": f"{int(round(used))}% used · {_format_compact_tokens(tok)} tokens"
-                    + ("" if exp else " (estimate, set limits in settings)"),
+                    + (
+                        f" · real quota unavailable: {self.quota_error[key]}"
+                        if key in self.quota_error
+                        else ("" if exp else " (estimate, set limits in settings)")
+                    ),
                 }
             )
         return out
@@ -180,18 +185,23 @@ class UsageTracker:
                     creds = json.loads(proc.stdout.strip())
             except Exception:
                 creds = None
+        self.quota_error.pop("claude", None)
         if creds is None:
+            self.quota_error["claude"] = "no credentials found"
             return []
         oauth = creds.get("claudeAiOauth") if isinstance(creds, dict) else None
         if not isinstance(oauth, dict):
+            self.quota_error["claude"] = "no OAuth login (run `claude` and /login)"
             return []
         token = str(oauth.get("accessToken") or "").strip()
         if not token:
+            self.quota_error["claude"] = "no access token"
             return []
         expires_at = oauth.get("expiresAt")
         if isinstance(expires_at, (int, float)) and expires_at > 0:
             exp_s = float(expires_at) / 1000.0 if expires_at > 1e12 else float(expires_at)
             if exp_s < time.time():
+                self.quota_error["claude"] = "token expired (open `claude` to refresh)"
                 return []
 
         req = urllib.request.Request(
@@ -207,9 +217,11 @@ class UsageTracker:
         try:
             with urllib.request.urlopen(req, timeout=4.0) as resp:
                 data = json.loads(resp.read().decode("utf-8", errors="replace"))
-        except Exception:
+        except Exception as exc:
+            self.quota_error["claude"] = f"quota API failed ({type(exc).__name__})"
             return []
         if not isinstance(data, dict):
+            self.quota_error["claude"] = "unexpected quota API response"
             return []
 
         entries: list[QuotaEntry] = []
@@ -590,6 +602,8 @@ class UsageTracker:
         out.append(f"7d {weekly_tok_str} ", style=w_style)
         out.append_text(self._weekly_bar_text(weekly_pct, invert_severity=True, width=4))
         out.append(f" {west}{int(round(weekly_pct))}%", style=w_style)
+        if key in self.quota_error:
+            out.append(" ⚠", style="#fbbf24")
         return out
 
     def format_banner_summary(

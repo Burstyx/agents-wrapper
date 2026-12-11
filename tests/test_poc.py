@@ -3112,6 +3112,7 @@ async def test_ctrl_click_file_viewer_fullscreen(
         assert "src/example.py" in title_txt
         assert "line 2" in title_txt
         viewer_log = app.screen.query_one("#file-viewer-log", RichLog)
+        await _wait_until(lambda: "def hello():" in _stream_text(viewer_log), timeout=4.0)
         assert "def hello():" in _stream_text(viewer_log)
 
         # Escape exits back to main view
