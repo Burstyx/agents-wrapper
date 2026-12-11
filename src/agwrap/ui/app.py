@@ -2383,7 +2383,7 @@ class AgWrapApp(App[None]):
     ) -> None:
         sess = self.active_session
         if sess is None:
-            self._write_wrapper_note("Aucune session active pour valider via agent.", error=True)
+            self._write_wrapper_note("No active session to validate via agent.", error=True)
             return
         prompt = self._build_agent_ship_prompt(
             state=state,

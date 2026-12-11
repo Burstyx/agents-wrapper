@@ -1939,7 +1939,7 @@ class ShipDiffModal(ModalScreen[dict[str, object] | None]):
             )
             return
 
-        self._refresh_lines(error_msg="✖ Saisis un message de commit (aucune session agent active).")
+        self._refresh_lines(error_msg="✖ Enter a commit message (no active agent session).")
 
     def action_ship_via_agent(self) -> None:
         self._submit_ship(force_agent=True)
@@ -2293,7 +2293,7 @@ class ToolOutputsModal(ModalScreen[None]):
         hdr.append(f"  [{rec.status}]", style="#f87171" if rec.is_error else "#4ade80")
         out.write(hdr)
         out.write(Text("─" * 60, style="#27272a"))
-        body = rec.output.strip("\n") if rec.output else ("(en cours…)" if rec.status == "running" else "(aucune sortie)")
+        body = rec.output.strip("\n") if rec.output else ("(running…)" if rec.status == "running" else "(no output)")
         out.write(Text(body, style="#f87171" if rec.is_error else "#e4e4e7"))
 
     def on_list_view_highlighted(self, event: ListView.Highlighted) -> None:

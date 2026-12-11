@@ -478,7 +478,7 @@ class AgentSession:
         self._last_chat_phase = None
         self.pending_permission = None
         self.pending_question = None
-        self.append_note(f"Reprise de la conversation {cid[:12]}…")
+        self.append_note(f"Resuming conversation {cid[:12]}…")
         recap = (
             list(preview)
             if preview is not None
