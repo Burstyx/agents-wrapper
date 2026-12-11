@@ -290,13 +290,15 @@ class UsageTracker:
             from agwrap.async_ops import run_bg
 
             key = (adapter or "claude").strip().lower()
-            await run_bg(self.get_totals, key)
             now = time.monotonic()
             if key == "claude" and (force or self._oauth_ts == 0.0 or (now - self._oauth_ts >= 60.0)):
                 self._oauth_ts = now
                 quotas = await run_bg(self._fetch_claude_oauth_quotas)
                 if quotas:
                     self._quotas_by_adapter["claude"] = quotas
+                else:
+                    # Retry sooner than the normal 60s cadence after a failed fetch.
+                    self._oauth_ts = now - 45.0
             elif key == "agy" and agy_cmd and (
                 force or self._agy_quota_ts == 0.0 or (now - self._agy_quota_ts >= 120.0)
             ):
@@ -304,6 +306,10 @@ class UsageTracker:
                 quotas = await run_bg(self._fetch_agy_cli_quotas, agy_cmd, agy_cwd)
                 if quotas:
                     self._quotas_by_adapter["agy"] = quotas
+            try:
+                await run_bg(self.get_totals, key)
+            except Exception:
+                pass
         finally:
             self._refreshing = False
 
