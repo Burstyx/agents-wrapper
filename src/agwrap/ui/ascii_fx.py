@@ -12,6 +12,7 @@ from rich.style import Style
 from rich.text import Text
 from textual import events
 from textual.message import Message
+from textual.selection import Selection
 from textual.strip import Strip
 from textual.timer import Timer
 from textual.widgets import RichLog
@@ -549,6 +550,12 @@ class AtmosphericRichLog(RichLog):
 
         return Strip(out, width).simplify().apply_style(self.rich_style)
 
+    def get_selection(self, selection: Selection) -> tuple[str, str] | None:
+        if not self.lines:
+            return None
+        full_text = "\n".join(strip.text for strip in self.lines)
+        return selection.extract(full_text), "\n"
+
     class FilePathClicked(Message):
         """Posted when the user Ctrl+Clicks on a file path inside the stream."""
 
@@ -557,9 +564,14 @@ class AtmosphericRichLog(RichLog):
             self.line_number = line_number
             super().__init__()
 
+    class CopyCodeBlockClicked(Message):
+        """Posted when the user clicks the [copy] button on a code block."""
+
+        def __init__(self, code_id: int) -> None:
+            self.code_id = code_id
+            super().__init__()
+
     def on_click(self, event: events.Click) -> None:
-        if not event.ctrl:
-            return
         offset = event.get_content_offset(self)
         if offset is None:
             return
@@ -567,6 +579,21 @@ class AtmosphericRichLog(RichLog):
         col = int(offset.x + self.scroll_offset.x)
         if not (0 <= line_idx < len(self.lines)):
             return
+
+        if not event.ctrl:
+            strip = self.lines[line_idx]
+            cur_col = 0
+            for seg in strip:
+                seg_w = cell_len(seg.text)
+                if cur_col <= col < cur_col + max(1, seg_w):
+                    meta = seg.style.meta if seg.style else None
+                    if isinstance(meta, dict) and "copy_code_id" in meta:
+                        event.stop()
+                        self.post_message(self.CopyCodeBlockClicked(int(meta["copy_code_id"])))
+                        return
+                cur_col += seg_w
+            return
+
         line_text = self.lines[line_idx].text
         hit = extract_file_path_at(line_text, col)
         if hit is not None:

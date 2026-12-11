@@ -29,7 +29,7 @@ def build_agwrap_system_prompt(
         "You are running inside agwrap (keyboard-first terminal wrapper).",
         f"- Shared Checklist (Ctrl+K): Use `{todo_tool}`{chk_hint} with Markdown checkboxes (`- [ ]`, `- [/]`, `- [x]`, `- [-]`); updates sync live with the user.",
         "- Diff & Review (Ctrl+D): User inspects Git diffs, stages/reverts hunks, and can send hunk review comments.",
-        "- Workspace & UI: Reference files by relative path (clickable viewer in chat); user can run `!shell` and `:commands` directly.",
+        "- Workspace & UI: ALWAYS write complete file paths (e.g. `src/agwrap/ui/app.py` or full absolute paths, never abbreviated like `.../app.py` or bare filenames) so Ctrl+Click opens them in the fullscreen viewer; user can run `!shell` and `:commands` directly.",
     ]
     if eco_mode:
         lines.extend(

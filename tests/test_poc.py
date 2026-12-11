@@ -3600,6 +3600,69 @@ async def test_slash_status_and_calibrated_token_limits(
         assert not sent_log.exists()
 
 
+@pytest.mark.asyncio
+async def test_stream_selection_code_block_copy_and_full_paths_prompt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from textual.selection import Selection
+    from agwrap.system_prompt import build_agwrap_system_prompt
+    from agwrap.ui.markdown_fx import get_registered_code_block, render_assistant_markdown
+
+    sys_prompt = build_agwrap_system_prompt(adapter_name="claude")
+    assert "ALWAYS write complete file paths" in sys_prompt
+
+    monkeypatch.setenv("AGWRAP_CONFIG_DIR", str(tmp_path / "cfg"))
+    app = AgWrapApp(
+        adapter=ADAPTERS["claude"],
+        cmd=[sys.executable, "-c", "import sys; sys.stdin.read()"],
+        cwd=tmp_path,
+        open_launcher=False,
+    )
+    copied: list[str] = []
+    monkeypatch.setattr(app, "copy_to_clipboard", lambda text: copied.append(text))
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        stream = app.query_one("#agent-stream", AtmosphericRichLog)
+        await _wait_until(lambda: app.active_session is not None, timeout=4.0)
+
+        rendered = render_assistant_markdown("Run:\n```bash\necho hello_world\n```")
+        stream.write(rendered)
+        await pilot.pause()
+
+        # Find copy_code_id in rendered stream segments
+        code_id: int | None = None
+        for strip in stream.lines:
+            for seg in strip:
+                meta = seg.style.meta if seg.style else None
+                if isinstance(meta, dict) and "copy_code_id" in meta:
+                    code_id = int(meta["copy_code_id"])
+                    break
+            if code_id is not None:
+                break
+        assert code_id is not None
+        assert get_registered_code_block(code_id) == "echo hello_world"
+
+        # Clicking copy button message copies the code block
+        stream.post_message(AtmosphericRichLog.CopyCodeBlockClicked(code_id))
+        await _wait_until(lambda: copied == ["echo hello_world"], timeout=3.0)
+
+        # Textual selection on stream extracts selected text
+        from textual.geometry import Offset
+
+        target_row = next(
+            i for i, strip in enumerate(stream.lines) if "echo hello_world" in strip.text
+        )
+        col_start = stream.lines[target_row].text.index("echo hello_world")
+        sel = Selection(
+            Offset(col_start, target_row),
+            Offset(col_start + len("echo hello_world"), target_row),
+        )
+        extracted = stream.get_selection(sel)
+        assert extracted is not None
+        assert extracted[0] == "echo hello_world"
+
+
+
 
 
 

@@ -55,6 +55,7 @@ from agwrap.notify import send_terminal_notification
 from agwrap.session import ACTIVE_STATES, AgentSession, AgentState
 from agwrap.transports import _derive_agy_base_cmd
 from agwrap.ui.ascii_fx import AtmosphericRichLog
+from agwrap.ui.markdown_fx import get_registered_code_block
 from agwrap.ui.screensaver_fx import SCENE_LABELS, SCREENSAVER_SCENES
 from agwrap.ui.widgets import (
     AgentLauncherModal,
@@ -231,6 +232,7 @@ class AgWrapApp(App[None]):
         Binding("ctrl+d", "toggle_diff", "Diff", priority=True),
         Binding("ctrl+k", "toggle_checklist", "Tasks", priority=True),
         Binding("ctrl+y", "copy_last", "Copy"),
+        Binding("ctrl+c", "copy_selection", "Copy Sel", show=False, priority=True),
         Binding("ctrl+t", "toggle_thinking", "Thought", show=False, priority=True),
         Binding("ctrl+x", "interrupt_agent", "Stop", show=False, priority=True),
         Binding("ctrl+up", "prev_turn", "Prev Turn", show=False),
@@ -2315,6 +2317,12 @@ class AgWrapApp(App[None]):
     def on_mouse_move(self, _event) -> None:
         self._touch_activity()
 
+    def on_mouse_up(self, _event) -> None:
+        self._touch_activity()
+        selected = self._current_selected_text()
+        if selected:
+            self._copy_text_to_clipboard(selected, label="selection", silent=True)
+
     def _check_screensaver_idle(self) -> None:
         if not self._screensaver_enabled or self._unmounting:
             return
@@ -3047,7 +3055,41 @@ class AgWrapApp(App[None]):
             nxt = order[0]
         nxt.focus()
 
+    def _current_selected_text(self) -> str:
+        try:
+            sel = self.screen.get_selected_text()
+            if sel and sel.strip():
+                return sel.strip("\n")
+        except Exception:
+            pass
+        focused = self.focused
+        if isinstance(focused, TextArea):
+            try:
+                sel = focused.selected_text
+                if sel:
+                    return sel
+            except Exception:
+                pass
+        return ""
+
+    def _copy_text_to_clipboard(
+        self, payload: str, *, label: str = "text", silent: bool = False
+    ) -> None:
+        self.copy_to_clipboard(payload)
+        self.run_worker(self._copy_via_system_clipboard(payload), exclusive=False)
+        if not silent:
+            self._write_wrapper_note(f"✓ Copied {label} ({len(payload)} chars).")
+
+    def action_copy_selection(self) -> None:
+        selected = self._current_selected_text()
+        if selected:
+            self._copy_text_to_clipboard(selected, label="selection")
+
     def action_copy_last(self) -> None:
+        selected = self._current_selected_text()
+        if selected:
+            self._copy_text_to_clipboard(selected, label="selection")
+            return
         self._copy_last(code_only=False)
 
     def _copy_last(self, *, code_only: bool = False) -> None:
@@ -3064,9 +3106,7 @@ class AgWrapApp(App[None]):
                 return
             payload = blocks[-1].strip()
             label = "last code block"
-        self.copy_to_clipboard(payload)
-        self.run_worker(self._copy_via_system_clipboard(payload), exclusive=False)
-        self._write_wrapper_note(f"✓ Copied {label} ({len(payload)} chars).")
+        self._copy_text_to_clipboard(payload, label=label)
 
     async def _copy_via_system_clipboard(self, payload: str) -> None:
         import shutil
@@ -3131,6 +3171,15 @@ class AgWrapApp(App[None]):
         self, event: AtmosphericRichLog.FilePathClicked
     ) -> None:
         self._open_file_viewer_from_raw(event.raw_path, line_number=event.line_number)
+
+    def on_atmospheric_rich_log_copy_code_block_clicked(
+        self, event: AtmosphericRichLog.CopyCodeBlockClicked
+    ) -> None:
+        code = get_registered_code_block(event.code_id)
+        if not code:
+            self._write_wrapper_note("Code block is no longer in copy cache.", error=True)
+            return
+        self._copy_text_to_clipboard(code, label="code block")
 
     def _resolve_clicked_file(self, raw_path: str) -> Path | None:
         cleaned = raw_path.strip().strip("`'\"()[]<>.,;")
