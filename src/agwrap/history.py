@@ -950,3 +950,101 @@ def load_conversation_preview(
             return preview
 
     return []
+
+
+def load_conversation_history_turns(
+    adapter: str,
+    conversation_id: str,
+    cwd: Path,
+    max_turns: int = 30,
+) -> list[PreviewTurn]:
+    """Load full (markdown-preserving) recent turns for displaying a resumed conversation."""
+    cid = (conversation_id or "").strip()
+    if not cid:
+        return []
+
+    def _cap(txt: str, limit: int = 12_000) -> str:
+        s = txt.strip()
+        if len(s) <= limit:
+            return s
+        return s[: limit - 1].rstrip() + "…"
+
+    if adapter == "claude":
+        projects_dir = _claude_projects_dir()
+        target_file: Path | None = None
+        if projects_dir.is_dir():
+            cand = projects_dir / encode_claude_project_dir(cwd) / f"{cid}.jsonl"
+            if cand.is_file():
+                target_file = cand
+            else:
+                for jf in projects_dir.glob(f"*/{cid}.jsonl"):
+                    target_file = jf
+                    break
+        if target_file is not None:
+            try:
+                lines = _read_jsonl_head_tail(target_file, head_bytes=32_768, tail_bytes=524_288)
+                turns: list[PreviewTurn] = []
+                for raw in lines:
+                    s = raw.strip()
+                    if not s:
+                        continue
+                    try:
+                        obj = json.loads(s)
+                    except Exception:
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    ev_type = obj.get("type")
+                    if ev_type == "user" and not obj.get("isMeta"):
+                        msg = obj.get("message")
+                        txt = _extract_claude_message_text(
+                            msg.get("content") if isinstance(msg, dict) else None
+                        )
+                        if txt and not _COMMAND_TAG_RE.match(txt):
+                            turns.append(PreviewTurn(role="user", text=_cap(txt)))
+                    elif ev_type == "assistant":
+                        msg = obj.get("message")
+                        if isinstance(msg, dict):
+                            txt = _extract_claude_message_text(msg.get("content"))
+                            if txt:
+                                turns.append(PreviewTurn(role="assistant", text=_cap(txt)))
+                if turns:
+                    return turns[-max_turns:]
+            except Exception:
+                pass
+
+    elif adapter == "agy":
+        transcript = _agy_home_dir() / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
+        if transcript.is_file():
+            try:
+                lines = _read_jsonl_head_tail(transcript, head_bytes=32_768, tail_bytes=524_288)
+                turns = []
+                for raw in lines:
+                    s = raw.strip()
+                    if not s:
+                        continue
+                    try:
+                        obj = json.loads(s)
+                    except Exception:
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    role_raw = str(obj.get("role") or obj.get("type") or "").lower()
+                    content = obj.get("text") or obj.get("content") or obj.get("message")
+                    if isinstance(content, dict):
+                        content = content.get("content") or content.get("text")
+                    txt = _extract_claude_message_text(content)
+                    if not txt:
+                        continue
+                    if role_raw in ("user", "user_input"):
+                        turns.append(PreviewTurn(role="user", text=_cap(txt)))
+                    elif role_raw in ("assistant", "model", "agent", "agent_response"):
+                        turns.append(PreviewTurn(role="assistant", text=_cap(txt)))
+                if turns:
+                    return turns[-max_turns:]
+            except Exception:
+                pass
+
+    fallback = load_conversation_preview(adapter, cid, cwd)
+    return fallback[-max_turns:] if fallback else []
+

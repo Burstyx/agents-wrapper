@@ -38,6 +38,7 @@ from agwrap.events import (
 )
 from agwrap.history import (
     PreviewTurn,
+    load_conversation_history_turns,
     load_conversation_preview,
     record_conversation_snapshot,
     rename_conversation,
@@ -301,22 +302,32 @@ class AgentSession:
         self._append_row(row)
 
     def append_resume_recap(self, conversation_id: str, preview: list[PreviewTurn]) -> None:
-        turns = [p for p in preview if p.text.strip()][-4:]
+        turns = [p for p in preview if p.text.strip()][-20:]
         if not turns:
             return
         header = Text()
-        header.append(f"  ◈ Recent exchange preview ({conversation_id[:8]})", style="dim #71717a")
+        header.append(
+            f"  ◈ Recent exchange preview ({conversation_id[:8]}) · {len(turns)} turns",
+            style="dim #71717a",
+        )
         self._append_row(header)
+        accent = self._adapter_accent()
         for turn in turns:
-            snippet = _first_line_preview(turn.text, limit=140)
-            row = Text()
             if turn.role == "user":
-                row.append("  ❯ ", style="dim #a78bfa")
-                row.append(snippet, style="dim #71717a")
+                self.append_user_echo(turn.text)
             else:
-                row.append("  ↳ ", style="dim #52525b")
-                row.append(snippet, style="dim #52525b")
-            self._append_row(row)
+                self.last_assistant_text = turn.text.strip()
+                hdr = Text()
+                hdr.append("╭─ ", style=f"bold {accent}")
+                hdr.append(f"◈ {self.adapter.display_name}", style=f"bold {accent}")
+                hdr.append(" · resumed", style="dim #52525b")
+                self._append_row(hdr)
+                self._append_row(render_assistant_markdown(turn.text))
+                ftr = Text()
+                ftr.append("╰─ ", style=f"bold {accent}")
+                ftr.append("history", style="dim #52525b")
+                self._append_row(ftr)
+        self._append_row(Text("  ────────────────────────────────────────", style="#27272a"))
 
     def _record_turn(self, role: str, text: str) -> None:
         cleaned = " ".join(text.strip().split())
@@ -355,11 +366,9 @@ class AgentSession:
             f"Session «{self.title}» [{self.adapter.name}/{self.transport.transport_name}] -> {' '.join(self.cmd)}"
         )
         if self.resume_id:
-            recap = (
-                list(self._initial_preview)
-                if self._initial_preview
-                else load_conversation_preview(self.adapter.name, self.resume_id, self.cwd)
-            )
+            recap = load_conversation_history_turns(
+                self.adapter.name, self.resume_id, self.cwd
+            ) or (list(self._initial_preview) if self._initial_preview else [])
             if recap:
                 self._recent_turns = list(recap)[-6:]
                 self.append_resume_recap(self.resume_id, recap)
@@ -479,10 +488,8 @@ class AgentSession:
         self.pending_permission = None
         self.pending_question = None
         self.append_note(f"Resuming conversation {cid[:12]}…")
-        recap = (
-            list(preview)
-            if preview is not None
-            else load_conversation_preview(self.adapter.name, cid, self.cwd)
+        recap = load_conversation_history_turns(self.adapter.name, cid, self.cwd) or (
+            list(preview) if preview is not None else []
         )
         if recap:
             self._recent_turns = list(recap)[-6:]
