@@ -74,6 +74,10 @@ class UsageTotals:
     weekly_cost_usd: float = 0.0
 
 
+DEFAULT_EST_SHORT_LIMIT = 25_000_000.0
+DEFAULT_EST_WEEKLY_LIMIT = 500_000_000.0
+
+
 class UsageTracker:
     """Tracks 5h/daily & weekly usage across sessions and caches agent quota snapshots."""
 
@@ -91,7 +95,7 @@ class UsageTracker:
     def export_quotas_data(self, adapter: str) -> list[dict[str, Any]]:
         """Return cached QuotaEntry list as dicts suitable for render_usage_card(data=...)."""
         key = (adapter or "claude").strip().lower()
-        return [
+        real = [
             {
                 "label": q.label,
                 "remaining_pct": q.remaining_pct,
@@ -100,6 +104,38 @@ class UsageTracker:
             }
             for q in (self._quotas_by_adapter.get(key) or [])
         ]
+        if real or key != "claude":
+            return real
+        # Fallback: estimate from local token counts (no OAuth quota available).
+        from agwrap.files import load_settings
+
+        cfg = load_settings()
+
+        def _lim(name: str, default: float) -> tuple[float, bool]:
+            raw = cfg.get(name)
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool) and float(raw) > 0:
+                return float(raw), True
+            return default, False
+
+        sl, s_exp = _lim("short_token_limit", DEFAULT_EST_SHORT_LIMIT)
+        wl, w_exp = _lim("weekly_token_limit", DEFAULT_EST_WEEKLY_LIMIT)
+        totals = self.get_totals(key)
+        out: list[dict[str, Any]] = []
+        for label, tok, lim, exp in (
+            ("5h (est.)", totals.short_tokens, sl, s_exp),
+            ("7d (est.)", totals.weekly_tokens, wl, w_exp),
+        ):
+            used = min(100.0, 100.0 * tok / lim)
+            out.append(
+                {
+                    "label": label,
+                    "remaining_pct": max(0.0, 100.0 - used),
+                    "reset_label": "",
+                    "detail": f"{int(round(used))}% used · {_format_compact_tokens(tok)} tokens"
+                    + ("" if exp else " (estimate, set limits in settings)"),
+                }
+            )
+        return out
 
     @staticmethod
     def _format_reset_iso(raw: str) -> str:
@@ -514,32 +550,29 @@ class UsageTracker:
         short_tok_str = _format_compact_tokens(totals.short_tokens) if totals.short_tokens > 0 else "0"
         weekly_tok_str = _format_compact_tokens(totals.weekly_tokens) if totals.weekly_tokens > 0 else "0"
 
-        if explicit_short_limit is not None:
-            short_pct = min(100.0, 100.0 * totals.short_tokens / explicit_short_limit)
-            short_style = (
-                "bold #f87171"
-                if short_pct >= 90
-                else ("bold #fbbf24" if short_pct >= 75 else "#a1a1aa")
-            )
-            out.append(
-                f"{short_lbl} {short_tok_str} ({int(round(short_pct))}%)",
-                style=short_style,
-            )
-        else:
-            out.append(
-                f"{short_lbl} {short_tok_str}",
-                style="#a1a1aa" if totals.short_tokens > 0 else "#71717a",
-            )
+        # No real quota available: estimate % from local token counts against
+        # configurable (or default) limits, flagged with "~".
+        est_short_limit = explicit_short_limit or DEFAULT_EST_SHORT_LIMIT
+        est_weekly_limit = explicit_weekly_limit or DEFAULT_EST_WEEKLY_LIMIT
+        est = "" if explicit_short_limit is not None else "~"
+        short_pct = min(100.0, 100.0 * totals.short_tokens / est_short_limit)
+        short_style = (
+            "bold #f87171"
+            if short_pct >= 90
+            else ("bold #fbbf24" if short_pct >= 75 else "#a1a1aa")
+        )
+        out.append(
+            f"{short_lbl} {short_tok_str} ({est}{int(round(short_pct))}%)",
+            style=short_style,
+        )
 
         out.append(" · ", style="#3f3f46")
         w_style = "#c4b5fd" if totals.weekly_tokens > 0 else "#71717a"
-        if explicit_weekly_limit is not None:
-            weekly_pct = min(100.0, 100.0 * totals.weekly_tokens / explicit_weekly_limit)
-            out.append("7d ", style=w_style)
-            out.append_text(self._weekly_bar_text(weekly_pct, invert_severity=True, width=4))
-            out.append(f" {int(round(weekly_pct))}%", style=w_style)
-        else:
-            out.append(f"7d {weekly_tok_str}", style=w_style)
+        west = "" if explicit_weekly_limit is not None else "~"
+        weekly_pct = min(100.0, 100.0 * totals.weekly_tokens / est_weekly_limit)
+        out.append(f"7d {weekly_tok_str} ", style=w_style)
+        out.append_text(self._weekly_bar_text(weekly_pct, invert_severity=True, width=4))
+        out.append(f" {west}{int(round(weekly_pct))}%", style=w_style)
         return out
 
     def format_banner_summary(

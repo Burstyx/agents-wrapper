@@ -3556,7 +3556,7 @@ async def test_slash_status_and_calibrated_token_limits(
     summary = tracker.render_banner_usage("claude").plain
     assert "5h 1.2M" in summary
     assert "7d 8.0M" in summary
-    assert "%" not in summary
+    assert "(~5%)" in summary and "~2%" in summary
 
     # When real live quotas are available (e.g. OAuth / sidecar), show exact % used + bar
     tracker.update_quota_snapshot(
