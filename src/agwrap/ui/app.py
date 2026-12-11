@@ -1661,6 +1661,11 @@ class AgWrapApp(App[None]):
             self.action_open_tools()
         elif cmd == ":usage":
             await self._show_usage_card()
+        elif cmd == ":status":
+            if sess is not None:
+                await sess.send_user_input("/status")
+            else:
+                self._write_wrapper_note("No active session.", error=True)
         elif cmd == ":model":
             if self.active_session is not None:
                 await self.active_session.switch_model(arg)

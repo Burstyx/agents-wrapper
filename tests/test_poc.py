@@ -3527,6 +3527,53 @@ async def test_eco_mode_toggle_and_persistence(
         assert app.active_session.eco_mode is False
 
 
+@pytest.mark.asyncio
+async def test_slash_status_and_calibrated_token_limits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+    from agwrap.usage_tracker import UsageTracker
+
+    monkeypatch.setenv("AGWRAP_CONFIG_DIR", str(tmp_path / "cfg"))
+    tracker = UsageTracker()
+    tracker.record_turn("claude", tokens=1_200_000, cost_usd=0.5)
+    tracker.record_turn("claude", tokens=6_800_000, cost_usd=2.0, ts=time.time() - 6 * 3600)
+    summary = tracker.render_banner_usage("claude").plain
+    assert "5h 1.2M (12%)" in summary
+    assert "7d" in summary and "10%" in summary
+    assert "100%" not in summary
+
+    sent_log = tmp_path / "sent.txt"
+    fake_script = tmp_path / "fake_status_claude.py"
+    fake_script.write_text(
+        f"import json, sys\nfrom pathlib import Path\n"
+        f"print(json.dumps({{'type': 'system', 'subtype': 'init', 'session_id': 'st1', 'model': 'claude-sonnet-5'}}), flush=True)\n"
+        f"for line in sys.stdin:\n"
+        f"    if line.strip(): Path({str(sent_log)!r}).write_text(line)\n",
+        encoding="utf-8",
+    )
+
+    app = AgWrapApp(
+        adapter=ADAPTERS["claude"],
+        cmd=[sys.executable, str(fake_script)],
+        cwd=tmp_path,
+        open_launcher=False,
+    )
+    async with app.run_test(size=(110, 30)) as pilot:
+        stream = app.query_one("#agent-stream", AtmosphericRichLog)
+        await _wait_until(
+            lambda: app.active_session is not None and app.active_session.state == AgentState.IDLE,
+            timeout=4.0,
+        )
+        cmd_input = app.query_one("#command-input", CommandInput)
+        cmd_input.focus()
+        cmd_input.value = "/status"
+        await pilot.press("enter")
+        await _wait_until(lambda: "claude-sonnet-5" in _stream_text(stream), timeout=3.0)
+        assert not sent_log.exists()
+
+
+
 
 
 

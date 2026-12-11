@@ -306,8 +306,8 @@ class UsageTracker:
 
         key = (adapter or "claude").strip().lower()
         short_lbl = "5h" if key == "claude" else "1d"
-        default_short_limit = 500_000.0 if key == "claude" else 1_000_000.0
-        default_weekly_limit = 5_000_000.0
+        default_short_limit = 10_000_000.0 if key == "claude" else 10_000_000.0
+        default_weekly_limit = 80_000_000.0 if key == "claude" else 50_000_000.0
 
         cfg = load_settings()
         raw_sl = cfg.get("short_token_limit")

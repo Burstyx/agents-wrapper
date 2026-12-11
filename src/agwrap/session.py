@@ -623,6 +623,24 @@ class AgentSession:
             self.append_usage_card(title="Claude Code Usage")
             return
 
+        if head == "/status":
+            self.append_user_echo(text)
+            sid = (self.transport.session_id or self.resume_id or "pending")[:12]
+            ctx_part = (
+                f" · ctx {self.context_pct}% ({self.context_tokens:,}/{self.context_window:,})"
+                if self.context_pct is not None and self.context_tokens and self.context_window
+                else ""
+            )
+            eco_part = " · eco ON" if self.eco_mode else ""
+            wt_part = f" · worktree {self.worktree_branch}" if self.worktree_branch else ""
+            self.append_note(
+                f"Session '{self.title}' [{sid}] · {self.adapter.name}/{self.transport.transport_name} "
+                f"· state={self.state.value} · model={self.model or 'default'} · mode={self.permission_mode}"
+                f"{ctx_part}{eco_part}{wt_part}"
+            )
+            self.append_usage_card(title=f"{self.adapter.display_name} · Status & Quotas")
+            return
+
         is_agy_sidecar = self.adapter.name == "agy" and head in AGY_SIDECAR_COMMANDS
 
         if self.state in ACTIVE_STATES and not is_agy_sidecar:
