@@ -186,8 +186,17 @@ def apply_agent_checklist_update(
     return updated
 
 
-def format_checklist_for_agent(items: list[ChecklistItem], checklist_path: Path) -> str:
+def format_checklist_for_agent(
+    items: list[ChecklistItem], checklist_path: Path, *, eco_mode: bool = False
+) -> str:
     """Format the current checklist as an actionable prompt for the active agent."""
+    active_items = (
+        [it for it in items if it.status in ("pending", "in_progress")]
+        if eco_mode
+        else items
+    )
+    if eco_mode and not active_items and items:
+        active_items = items
     lines = [
         "Here is our shared checklist. Work through the pending/in-progress items and keep it updated "
         f"(either via your todo/steps tool or by updating `{checklist_path}`):",
@@ -199,9 +208,9 @@ def format_checklist_for_agent(items: list[ChecklistItem], checklist_path: Path)
         "done": "x",
         "skipped": "-",
     }
-    if not items:
+    if not active_items:
         lines.append("(The checklist is currently empty — feel free to populate it with your plan.)")
     else:
-        for item in items:
+        for item in active_items:
             lines.append(f"- [{marker_map.get(item.status, ' ')}] {item.title}")
     return "\n".join(lines)

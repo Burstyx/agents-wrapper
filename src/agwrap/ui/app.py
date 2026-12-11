@@ -160,6 +160,7 @@ class AgWrapCommandProvider(Provider):
             ("Shell: Run Local Command", "Execute a shell command in workspace (!<cmd>)", lambda: app.prefill_input("!")),
             ("View: Toggle Diff Drawer", "Expand or collapse right Diff drawer (Ctrl+D)", app.action_toggle_diff),
             ("View: Toggle Checklist Drawer", "Expand or collapse right Checklist drawer (Ctrl+K)", app.action_toggle_checklist),
+            ("Mode: Toggle Token Saver (Eco)", "Enable/disable concise Token Saver mode (:eco)", app.action_toggle_eco),
             ("View: Toggle Fullscreen Diff", "Expand Diff view to fullscreen", lambda: app._apply_diff_state(open=True, fullscreen=not app._diff_fullscreen)),
             ("View: Toggle Thought Trail", "Expand or collapse the agent thinking block (Ctrl+T)", app.action_toggle_thinking),
             ("Git: Refresh Diffs", "Force rescan Git status & diffs (F5 / :refresh)", app.action_refresh_diffs),
@@ -289,6 +290,7 @@ class AgWrapApp(App[None]):
             raw_scene if raw_scene in SCREENSAVER_SCENES else SCREENSAVER_SCENES[0]
         )
         self._notifications_enabled: bool = bool(cfg.get("notifications_enabled", True))
+        self._token_saver: bool = bool(cfg.get("token_saver", False))
         self._last_activity_at: float = time.monotonic()
 
         self._initial_adapter = adapter
@@ -595,6 +597,7 @@ class AgWrapApp(App[None]):
             worktree_path=worktree_path,
             worktree_branch=worktree_branch,
             worktree_root=worktree_root,
+            eco_mode=self._token_saver,
         )
         self.sessions.append(session)
         await self.switch_session(sid)
@@ -978,6 +981,7 @@ class AgWrapApp(App[None]):
                 sessions=self.sessions,
                 active_session_id=self._active_session_id,
                 anim_tick=self._banner_tick,
+                eco_mode=self._token_saver,
             )
             return
 
@@ -1006,6 +1010,7 @@ class AgWrapApp(App[None]):
             worktree_branch=sess.worktree_branch,
             context_tokens=sess.context_tokens,
             context_window=sess.context_window,
+            eco_mode=self._token_saver,
         )
 
     def _write_wrapper_note(self, message: str, error: bool = False) -> None:
@@ -1745,6 +1750,8 @@ class AgWrapApp(App[None]):
                 await self._send_checklist_to_agent()
             else:
                 self.action_toggle_checklist()
+        elif cmd in (":eco", ":saver"):
+            self._handle_eco_cmd(arg)
         elif cmd == ":screensaver":
             self._handle_screensaver_cmd(arg)
         elif cmd in (":quit", ":q", ":exit"):
@@ -2037,6 +2044,33 @@ class AgWrapApp(App[None]):
         )
         await self._save_and_render_checklist(selected_index=len(self._checklist_items) - 1)
 
+    def _set_eco_mode(self, enabled: bool) -> None:
+        self._token_saver = bool(enabled)
+        submit_io(save_settings, {"token_saver": self._token_saver})
+        for s in self.sessions:
+            s.set_eco_mode(self._token_saver)
+        self._update_banner()
+        state_lbl = "ON (concise prompts, targeted reads, compact context)" if self._token_saver else "OFF"
+        self._write_wrapper_note(f"Token Saver (Eco): {state_lbl}")
+
+    def action_toggle_eco(self) -> None:
+        self._set_eco_mode(not self._token_saver)
+
+    def _handle_eco_cmd(self, arg: str) -> None:
+        tok = (arg or "").strip().lower()
+        if not tok or tok in ("toggle", "t"):
+            self._set_eco_mode(not self._token_saver)
+        elif tok in ("on", "true", "1", "enable"):
+            self._set_eco_mode(True)
+        elif tok in ("off", "false", "0", "disable"):
+            self._set_eco_mode(False)
+        elif tok in ("status", "show"):
+            self._write_wrapper_note(
+                f"Token Saver (Eco) is {'ON' if self._token_saver else 'OFF'}."
+            )
+        else:
+            self._write_wrapper_note("Usage: :eco [on|off|toggle|status]", error=True)
+
     async def _send_checklist_to_agent(self) -> None:
         sess = self.active_session
         if sess is None:
@@ -2045,7 +2079,9 @@ class AgWrapApp(App[None]):
         path = checklist_file_for_cwd(self._active_cwd())
         items_copy = list(self._checklist_items)
         await run_bg(save_checklist, path, items_copy)
-        prompt = format_checklist_for_agent(items_copy, path)
+        prompt = format_checklist_for_agent(
+            items_copy, path, eco_mode=self._token_saver
+        )
         await sess.send_user_input(prompt)
         self.query_one("#command-input", CommandInput).focus()
 

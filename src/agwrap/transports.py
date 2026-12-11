@@ -212,6 +212,7 @@ def build_claude_argv(
     permission_mode: str | None = None,
     continue_session: bool = False,
     resume_id: str | None = None,
+    append_system_prompt: str | None = None,
 ) -> list[str]:
     argv = list(cmd)
     if not _has_flag(argv, "-p", "--print"):
@@ -237,6 +238,8 @@ def build_claude_argv(
         argv.extend(["--resume", resume_id])
     elif continue_session and not _has_flag(argv, "-c", "--continue"):
         argv.append("--continue")
+    if append_system_prompt and not _has_flag(argv, "--append-system-prompt", "--system-prompt"):
+        argv.extend(["--append-system-prompt", append_system_prompt])
     return argv
 
 
@@ -433,12 +436,14 @@ class NDJSONTransport(AgentTransport, ABC):
         sandbox: bool = False,
         debug_log: Path | None = None,
         env: dict[str, str] | None = None,
+        system_prompt: str | None = None,
     ) -> None:
         self.cmd = list(cmd)
         self.cwd = Path(cwd)
         self._on_event = on_event
         self._on_exit = on_exit
         self._model = model
+        self._system_prompt = system_prompt
         self._permission_mode = permission_mode
         self._continue_session = continue_session
         self._resume_id = resume_id
@@ -733,6 +738,7 @@ class ClaudeStreamTransport(NDJSONTransport):
             permission_mode=self._permission_mode,
             continue_session=self._continue_session,
             resume_id=self._resume_id,
+            append_system_prompt=self._system_prompt,
         )
 
     def _build_env(self) -> dict[str, str]:
@@ -1153,6 +1159,7 @@ class AgyStreamTransport(NDJSONTransport):
         self._rendered_any_text_in_turn = False
         self._turn_active: bool = False
         self._silent_reinit: bool = False
+        self._sent_system_prompt: bool = False
 
     @property
     def transport_name(self) -> str:
@@ -1227,10 +1234,14 @@ class AgyStreamTransport(NDJSONTransport):
 
         self._rendered_any_text_in_turn = False
         self._turn_active = True
+        payload_text = text
+        if self._system_prompt and not self._sent_system_prompt:
+            self._sent_system_prompt = True
+            payload_text = f"{self._system_prompt}\n\n{text}"
         await self._write_json(
             {
                 "event": "user",
-                "message": {"content": text},
+                "message": {"content": payload_text},
             }
         )
 
@@ -1487,6 +1498,7 @@ def create_transport(
     sandbox: bool = False,
     debug_log: Path | None = None,
     env: dict[str, str] | None = None,
+    system_prompt: str | None = None,
 ) -> AgentTransport:
     """Instantiate the structured NDJSON transport for Claude Code or Antigravity CLI."""
     chosen = (
@@ -1509,6 +1521,7 @@ def create_transport(
             sandbox=sandbox,
             debug_log=debug_log,
             env=env,
+            system_prompt=system_prompt,
         )
     if chosen == "agy-stream":
         return AgyStreamTransport(
@@ -1524,5 +1537,6 @@ def create_transport(
             sandbox=sandbox,
             debug_log=debug_log,
             env=env,
+            system_prompt=system_prompt,
         )
     raise ValueError(f"Unsupported transport '{chosen}'. Supported: claude-stream, agy-stream.")

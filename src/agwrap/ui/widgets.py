@@ -155,6 +155,7 @@ class StatusBanner(Static):
         worktree_branch: str | None = None,
         context_tokens: int | None = None,
         context_window: int | None = None,
+        eco_mode: bool = False,
     ) -> None:
         del pid, transport_label, context_pct, context_tokens, context_window
         grid = Table.grid(expand=True)
@@ -199,6 +200,10 @@ class StatusBanner(Static):
             info = get_permission_mode_info(permission_mode)
             left.append(" ", style="")
             left.append(f"[{info.icon} {info.badge}]", style=info.style)
+
+        if eco_mode:
+            left.append(" ", style="")
+            left.append("🌿eco", style="bold #4ade80")
 
         if model:
             left.append(" · ", style="#3f3f46")

@@ -3450,6 +3450,76 @@ async def test_async_ops_background_threading() -> None:
     assert order == list(range(10))
 
 
+def test_system_prompt_and_eco_compaction(tmp_path: Path) -> None:
+    from agwrap.checklist import ChecklistItem, format_checklist_for_agent
+    from agwrap.system_prompt import AGWRAP_ENV_VERSION, build_agwrap_system_prompt
+    from agwrap.transports import build_claude_argv
+
+    chk_path = tmp_path / "chk.md"
+    normal = build_agwrap_system_prompt(adapter_name="claude", checklist_path=chk_path, eco_mode=False)
+    assert AGWRAP_ENV_VERSION in normal
+    assert "Shared Checklist (Ctrl+K)" in normal
+    assert "[token-saver: ON]" not in normal
+
+    eco = build_agwrap_system_prompt(adapter_name="claude", checklist_path=chk_path, eco_mode=True)
+    assert "[token-saver: ON]" in eco
+    assert "maximally concise" in eco
+
+    argv = build_claude_argv(["claude"], append_system_prompt=eco)
+    assert "--append-system-prompt" in argv
+    assert eco in argv
+
+    items = [
+        ChecklistItem(id="1", title="Already done", status="done"),
+        ChecklistItem(id="2", title="Still pending", status="pending"),
+    ]
+    compact = format_checklist_for_agent(items, chk_path, eco_mode=True)
+    assert "Still pending" in compact
+    assert "Already done" not in compact
+
+
+@pytest.mark.asyncio
+async def test_eco_mode_toggle_and_persistence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from io import StringIO
+    from rich.console import Console
+    from agwrap.files import load_settings
+
+    monkeypatch.setenv("AGWRAP_CONFIG_DIR", str(tmp_path / "cfg"))
+    app = AgWrapApp(
+        adapter=ADAPTERS["claude"],
+        cmd=[sys.executable, "-c", "import sys; sys.stdin.read()"],
+        cwd=tmp_path,
+        open_launcher=False,
+    )
+    async with app.run_test(size=(100, 30)) as pilot:
+        await _wait_until(
+            lambda: app.active_session is not None and app.active_session.state == AgentState.IDLE,
+            timeout=4.0,
+        )
+        cmd_input = app.query_one("#command-input", CommandInput)
+        cmd_input.focus()
+        cmd_input.value = ":eco on"
+        await pilot.press("enter")
+        await _wait_until(lambda: app._token_saver is True, timeout=3.0)
+        assert app.active_session.eco_mode is True
+
+        banner = app.query_one("#status-banner", StatusBanner)
+        buf = StringIO()
+        Console(file=buf, width=100, force_terminal=False).print(banner.content)
+        assert "eco" in buf.getvalue()
+
+        # Flush serialized I/O writer before checking settings.json
+        await _wait_until(lambda: bool(load_settings().get("token_saver")), timeout=3.0)
+
+        cmd_input.value = ":eco off"
+        await pilot.press("enter")
+        await _wait_until(lambda: app._token_saver is False, timeout=3.0)
+        assert app.active_session.eco_mode is False
+
+
+
 
 
 

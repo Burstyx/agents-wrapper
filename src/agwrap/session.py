@@ -20,6 +20,7 @@ from agwrap.adapters import (
 )
 from agwrap.async_ops import run_bg, submit_io
 from agwrap.checklist import checklist_file_for_cwd
+from agwrap.system_prompt import build_agwrap_system_prompt
 from agwrap.events import (
     ActivityEvent,
     AgentEvent,
@@ -126,6 +127,7 @@ class AgentSession:
         worktree_branch: str | None = None,
         worktree_root: Path | None = None,
         done: bool = False,
+        eco_mode: bool = False,
     ) -> None:
         self.id = session_id
         self.title = title
@@ -150,7 +152,17 @@ class AgentSession:
         self.worktree_branch: str | None = worktree_branch
         self.worktree_root: Path | None = Path(worktree_root).resolve() if worktree_root else None
         self.done: bool = bool(done)
+        self.eco_mode: bool = bool(eco_mode)
+        self._pending_eco_notice: bool = False
         self.last_turn_duration_s: float = 0.0
+
+        checklist_path = checklist_file_for_cwd(self.cwd)
+        sys_prompt = build_agwrap_system_prompt(
+            adapter_name=self.adapter.name,
+            checklist_path=checklist_path,
+            eco_mode=self.eco_mode,
+        )
+        eff_effort = self.effort or ("low" if self.eco_mode and self.adapter.name == "agy" else None)
 
         self.transport: AgentTransport = create_transport(
             adapter=self.adapter,
@@ -163,10 +175,11 @@ class AgentSession:
             permission_mode=self.permission_mode,
             continue_session=self.continue_session,
             resume_id=self.resume_id,
-            effort=self.effort,
+            effort=eff_effort,
             sandbox=self.sandbox,
             debug_log=self.debug_log,
-            env={"AGWRAP_CHECKLIST_FILE": str(checklist_file_for_cwd(self.cwd))},
+            env={"AGWRAP_CHECKLIST_FILE": str(checklist_path)},
+            system_prompt=sys_prompt,
         )
 
         self.state: AgentState = AgentState.STOPPED
@@ -203,6 +216,20 @@ class AgentSession:
         if self.context_tokens is None or self.context_window is None or self.context_window <= 0:
             return None
         return min(100, int(round(100.0 * self.context_tokens / self.context_window)))
+
+    def set_eco_mode(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        if self.eco_mode == enabled:
+            return
+        self.eco_mode = enabled
+        self._pending_eco_notice = True
+        if hasattr(self.transport, "_system_prompt"):
+            self.transport._system_prompt = build_agwrap_system_prompt(
+                adapter_name=self.adapter.name,
+                checklist_path=checklist_file_for_cwd(self.cwd),
+                eco_mode=self.eco_mode,
+            )
+        self._emit("state")
 
     def _emit(self, kind: str) -> None:
         if not self._closed:
@@ -639,8 +666,18 @@ class AgentSession:
         self._turn_count += 1
         self._record_turn("user", stripped)
 
+        payload = text
+        if self._pending_eco_notice:
+            self._pending_eco_notice = False
+            cue = (
+                "[token-saver: ON — be maximally concise, skip filler, batch reads/tools]"
+                if self.eco_mode
+                else "[token-saver: OFF]"
+            )
+            payload = f"{cue}\n\n{text}"
+
         try:
-            await self.transport.send_user_input(text)
+            await self.transport.send_user_input(payload)
         except Exception as exc:
             self.append_note(f"Failed sending input to agent: {exc}", error=True)
             self.turn_started_at = None
