@@ -143,7 +143,7 @@ class StatusBanner(Static):
         context_pct: int | None = None,
         queue_len: int = 0,
         stats_label: str | None = None,
-        usage_summary: str | None = None,
+        usage_summary: str | Text | None = None,
         layout_label: str = "",
         sessions: list[AgentSession] | None = None,
         active_session_id: str | None = None,
@@ -224,7 +224,10 @@ class StatusBanner(Static):
             right.append(" · ", style="#3f3f46")
 
         if usage_summary:
-            right.append(usage_summary, style="#c4b5fd")
+            if isinstance(usage_summary, Text):
+                right.append_text(usage_summary)
+            else:
+                right.append(usage_summary, style="#c4b5fd")
             right.append(" · ", style="#3f3f46")
 
         if stats_label:

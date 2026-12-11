@@ -2925,10 +2925,10 @@ async def test_status_banner_always_shows_5h_weekly_usage_without_context(
         await _wait_until(lambda: app.active_session is not None, timeout=4.0)
         await pilot.pause()
 
-        # Before any turn, 5h and 7d usage are always visible and context gauge is absent
+        # Before any turn, 5h and 7d usage with progress bar are always visible and context gauge is absent
         initial_banner = _banner_text(banner)
         assert "5h $0.00" in initial_banner
-        assert "7d $0.00" in initial_banner
+        assert "7d ▱▱▱▱▱ $0.00" in initial_banner
         assert "ctx " not in initial_banner
 
         cmd_input = app.query_one("#command-input", CommandInput)
@@ -2936,7 +2936,7 @@ async def test_status_banner_always_shows_5h_weekly_usage_without_context(
         cmd_input.value = "hello"
         await pilot.press("enter")
         await _wait_until(lambda: "5h $0.25" in _banner_text(banner), timeout=4.0)
-        assert "7d $0.25" in _banner_text(banner)
+        assert "7d ▰▱▱▱▱ $0.25" in _banner_text(banner)
         assert "ctx " not in _banner_text(banner)
 
 

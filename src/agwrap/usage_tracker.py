@@ -263,17 +263,53 @@ class UsageTracker:
         except Exception:
             pass
 
-    def format_banner_summary(
+    def _weekly_bar_text(
+        self,
+        pct: float,
+        *,
+        invert_severity: bool = True,
+        width: int = 5,
+    ) -> Text:
+        from rich.text import Text
+
+        clamped = max(0.0, min(100.0, float(pct)))
+        filled = min(width, max(0, int(round(width * clamped / 100.0))))
+        if clamped > 0 and filled == 0:
+            filled = 1
+        empty = max(0, width - filled)
+
+        if invert_severity:
+            fill_style = "bold #f87171" if clamped >= 90 else ("bold #fbbf24" if clamped >= 75 else "#a78bfa")
+        else:
+            fill_style = "#4ade80" if clamped >= 50 else ("#fbbf24" if clamped >= 20 else "#f87171")
+
+        t = Text(no_wrap=True)
+        if filled:
+            t.append("▰" * filled, style=fill_style)
+        if empty:
+            t.append("▱" * empty, style="#3f3f46")
+        return t
+
+    def render_banner_usage(
         self,
         adapter: str | None,
         *,
         model: str | None = None,
         now: float | None = None,
-    ) -> str:
-        """Return a compact always-visible 5h/daily & weekly usage string for StatusBanner."""
+        weekly_budget_usd: float | None = None,
+    ) -> Any:
+        """Return a styled Rich Text with 5h/daily & weekly usage + 7d progress bar."""
+        from rich.text import Text
+
+        from agwrap.files import load_settings
+
         key = (adapter or "claude").strip().lower()
         short_lbl = "5h" if key == "claude" else "1d"
+        if weekly_budget_usd is None:
+            raw_b = load_settings().get("weekly_budget_usd")
+            weekly_budget_usd = float(raw_b) if isinstance(raw_b, (int, float)) and float(raw_b) > 0 else 50.0
 
+        out = Text(no_wrap=True)
         quotas = self._quotas_by_adapter.get(key) or []
         if quotas:
             five_h_q = next(
@@ -285,9 +321,14 @@ class UsageTracker:
                 None,
             )
             if five_h_q is not None and weekly_q is not None:
-                return f"5h {int(round(five_h_q.remaining_pct))}% · 7d {int(round(weekly_q.remaining_pct))}%"
+                rem_w = weekly_q.remaining_pct
+                out.append(f"5h {int(round(five_h_q.remaining_pct))}%", style="#a1a1aa")
+                out.append(" · ", style="#3f3f46")
+                out.append("7d ", style="#c4b5fd")
+                out.append_text(self._weekly_bar_text(rem_w, invert_severity=False))
+                out.append(f" {int(round(rem_w))}%", style="#c4b5fd")
+                return out
 
-            # Model-based quotas (e.g. agy)
             active_q = None
             if model:
                 ml = model.lower()
@@ -296,33 +337,43 @@ class UsageTracker:
                 enabled = [q for q in quotas if q.detail != "disabled"]
                 active_q = min(enabled, key=lambda q: q.remaining_pct) if enabled else quotas[0]
 
-            totals = self.get_totals(key, now=now)
             q_pct = int(round(active_q.remaining_pct))
-            if totals.weekly_cost_usd > 0 or totals.short_cost_usd > 0:
-                return (
-                    f"quota {q_pct}% · "
-                    f"{short_lbl} {_format_usd(totals.short_cost_usd)} · "
-                    f"7d {_format_usd(totals.weekly_cost_usd)}"
-                )
-            if totals.weekly_tokens > 0 or totals.short_tokens > 0:
-                return (
-                    f"quota {q_pct}% · "
-                    f"{short_lbl} {_format_compact_tokens(totals.short_tokens)} · "
-                    f"7d {_format_compact_tokens(totals.weekly_tokens)}"
-                )
-            return f"quota {q_pct}% · {short_lbl} 0 · 7d 0"
+            out.append(f"quota {q_pct}%", style="#a1a1aa")
+            out.append(" · ", style="#3f3f46")
 
         totals = self.get_totals(key, now=now)
         if totals.weekly_cost_usd > 0 or totals.short_cost_usd > 0:
-            return (
-                f"{short_lbl} {_format_usd(totals.short_cost_usd)} · "
-                f"7d {_format_usd(totals.weekly_cost_usd)}"
-            )
+            pct = min(100.0, 100.0 * totals.weekly_cost_usd / weekly_budget_usd)
+            out.append(f"{short_lbl} {_format_usd(totals.short_cost_usd)}", style="#a1a1aa")
+            out.append(" · ", style="#3f3f46")
+            out.append("7d ", style="#c4b5fd")
+            out.append_text(self._weekly_bar_text(pct, invert_severity=True))
+            out.append(f" {_format_usd(totals.weekly_cost_usd)}", style="#c4b5fd")
+            return out
+
         if totals.weekly_tokens > 0 or totals.short_tokens > 0:
-            return (
-                f"{short_lbl} {_format_compact_tokens(totals.short_tokens)} · "
-                f"7d {_format_compact_tokens(totals.weekly_tokens)}"
-            )
-        if key == "claude":
-            return "5h $0.00 · 7d $0.00"
-        return "1d 0 · 7d 0"
+            pct = min(100.0, 100.0 * totals.weekly_tokens / 5_000_000.0)
+            out.append(f"{short_lbl} {_format_compact_tokens(totals.short_tokens)}", style="#a1a1aa")
+            out.append(" · ", style="#3f3f46")
+            out.append("7d ", style="#c4b5fd")
+            out.append_text(self._weekly_bar_text(pct, invert_severity=True))
+            out.append(f" {_format_compact_tokens(totals.weekly_tokens)}", style="#c4b5fd")
+            return out
+
+        zero_val = "$0.00" if key == "claude" else "0"
+        out.append(f"{short_lbl} {zero_val}", style="#71717a")
+        out.append(" · ", style="#3f3f46")
+        out.append("7d ", style="#71717a")
+        out.append_text(self._weekly_bar_text(0.0, invert_severity=True))
+        out.append(f" {zero_val}", style="#71717a")
+        return out
+
+    def format_banner_summary(
+        self,
+        adapter: str | None,
+        *,
+        model: str | None = None,
+        now: float | None = None,
+    ) -> str:
+        """Return plain-text 5h/daily & weekly usage summary with progress bar."""
+        return self.render_banner_usage(adapter, model=model, now=now).plain

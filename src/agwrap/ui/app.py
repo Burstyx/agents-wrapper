@@ -896,7 +896,7 @@ class AgWrapApp(App[None]):
         banner = banners.first(StatusBanner)
         layout_label = "diff full" if self._diff_fullscreen else ("diff" if self._diff_open else "")
         if sess is None:
-            usage_summary = self._usage_tracker.format_banner_summary(
+            usage_summary = self._usage_tracker.render_banner_usage(
                 self._initial_adapter.name if self._initial_adapter else "claude"
             )
             banner.update_status(
@@ -914,7 +914,7 @@ class AgWrapApp(App[None]):
             )
             return
 
-        usage_summary = self._usage_tracker.format_banner_summary(
+        usage_summary = self._usage_tracker.render_banner_usage(
             sess.adapter.name,
             model=sess.model,
         )

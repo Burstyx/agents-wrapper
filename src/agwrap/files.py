@@ -157,6 +157,7 @@ DEFAULT_SETTINGS: dict[str, object] = {
     "screensaver_scene": "orbit",
     "notifications_enabled": True,
     "default_modes": {},
+    "weekly_budget_usd": 50.0,
 }
 
 
@@ -199,6 +200,9 @@ def load_settings() -> dict[str, object]:
         settings["default_modes"] = {
             str(k): str(v) for k, v in dm.items() if isinstance(k, str) and isinstance(v, str) and v.strip()
         }
+    wb = raw.get("weekly_budget_usd")
+    if isinstance(wb, (int, float)) and not isinstance(wb, bool) and float(wb) > 0:
+        settings["weekly_budget_usd"] = float(wb)
     return settings
 
 
@@ -212,6 +216,8 @@ def save_settings(updates: dict[str, object]) -> dict[str, object]:
             merged[key] = max(10, int(val))
         elif key == "screensaver_scene" and isinstance(val, str) and val.strip():
             merged[key] = val.strip().lower()
+        elif key == "weekly_budget_usd" and isinstance(val, (int, float)) and float(val) > 0:
+            merged[key] = float(val)
         elif key == "default_modes" and isinstance(val, dict):
             cur = dict(merged.get("default_modes") or {}) if isinstance(merged.get("default_modes"), dict) else {}
             for ak, mv in val.items():
