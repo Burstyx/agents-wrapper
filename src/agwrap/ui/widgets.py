@@ -157,24 +157,23 @@ class StatusBanner(Static):
         context_window: int | None = None,
         eco_mode: bool = False,
     ) -> None:
-        del pid, transport_label, context_pct, context_tokens, context_window
+        del pid, transport_label, context_pct, stats_label, context_tokens, context_window
         grid = Table.grid(expand=True)
         grid.add_column(justify="left", ratio=1, no_wrap=True, overflow="ellipsis")
         grid.add_column(justify="right", no_wrap=True)
 
         left = Text(no_wrap=True, overflow="ellipsis")
         left.append("◈ ", style="bold #a78bfa")
-        left.append("agwrap", style="bold #f4f4f5")
         if session_title:
-            left.append(" · ", style="#3f3f46")
             left.append(session_title, style="bold #e4e4e7")
             left.append(f" ({adapter_display})", style="#71717a")
             if done:
-                left.append(" ✓ done", style="bold #4ade80")
+                left.append(" ✓", style="bold #4ade80")
             if worktree_branch:
                 short_wt = worktree_branch.removeprefix("agwrap/")
                 left.append(f" ⎇ {short_wt}", style="#c4b5fd")
         else:
+            left.append("agwrap", style="bold #f4f4f5")
             left.append(" · ", style="#3f3f46")
             left.append("no active session", style="#71717a")
 
@@ -216,7 +215,7 @@ class StatusBanner(Static):
             bg_perm = sum(1 for s in bg if s.state == AgentState.PERMISSION)
             bg_busy = sum(1 for s in bg if s.state in ACTIVE_STATES and s.state != AgentState.PERMISSION)
             bg_unread = sum(1 for s in bg if s.unread)
-            right.append(f"{len(sess_list)} sessions", style="#d4d4d8")
+            right.append(f"{len(sess_list)}s", style="#d4d4d8")
             if bg_perm:
                 right.append(f" ⏳{bg_perm}", style="bold #fbbf24")
             elif bg_busy:
@@ -237,10 +236,6 @@ class StatusBanner(Static):
                 right.append(usage_summary, style="#c4b5fd")
             right.append(" · ", style="#3f3f46")
 
-        if stats_label:
-            right.append(stats_label, style="#71717a")
-            right.append(" · ", style="#3f3f46")
-
         if not repo.is_git_repo:
             right.append("no git", style="#52525b")
         else:
@@ -250,8 +245,7 @@ class StatusBanner(Static):
             if count == 0:
                 right.append("clean", style="#71717a")
             else:
-                label = "file" if count == 1 else "files"
-                right.append(f"{count} {label} ", style="#e4e4e7")
+                right.append(f"{count}f ", style="#e4e4e7")
                 right.append(f"+{repo.total_additions}", style="#4ade80")
                 right.append(" ", style="")
                 right.append(f"-{repo.total_deletions}", style="#f87171")

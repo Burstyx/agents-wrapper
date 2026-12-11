@@ -991,7 +991,7 @@ class AgWrapApp(App[None]):
         )
         banner.update_status(
             session_title=sess.title,
-            adapter_display=sess.adapter.display_name,
+            adapter_display=sess.adapter.name,
             agent_state=sess.state,
             pid=sess.transport.pid if sess.transport.is_running else None,
             repo=self._repo_state,

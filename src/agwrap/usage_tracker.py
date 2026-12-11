@@ -298,16 +298,30 @@ class UsageTracker:
         now: float | None = None,
         weekly_budget_usd: float | None = None,
     ) -> Any:
-        """Return a styled Rich Text with 5h/daily & weekly usage + 7d progress bar."""
+        """Return a compact styled Rich Text with adaptive 5h/1d & 7d token limit progress."""
+        del weekly_budget_usd
         from rich.text import Text
 
         from agwrap.files import load_settings
 
         key = (adapter or "claude").strip().lower()
         short_lbl = "5h" if key == "claude" else "1d"
-        if weekly_budget_usd is None:
-            raw_b = load_settings().get("weekly_budget_usd")
-            weekly_budget_usd = float(raw_b) if isinstance(raw_b, (int, float)) and float(raw_b) > 0 else 50.0
+        default_short_limit = 500_000.0 if key == "claude" else 1_000_000.0
+        default_weekly_limit = 5_000_000.0
+
+        cfg = load_settings()
+        raw_sl = cfg.get("short_token_limit")
+        raw_wl = cfg.get("weekly_token_limit")
+        short_limit = (
+            float(raw_sl)
+            if isinstance(raw_sl, (int, float)) and not isinstance(raw_sl, bool) and float(raw_sl) > 0
+            else default_short_limit
+        )
+        weekly_limit = (
+            float(raw_wl)
+            if isinstance(raw_wl, (int, float)) and not isinstance(raw_wl, bool) and float(raw_wl) > 0
+            else default_weekly_limit
+        )
 
         out = Text(no_wrap=True)
         quotas = self._quotas_by_adapter.get(key) or []
@@ -322,10 +336,10 @@ class UsageTracker:
             )
             if five_h_q is not None and weekly_q is not None:
                 rem_w = weekly_q.remaining_pct
-                out.append(f"5h {int(round(five_h_q.remaining_pct))}%", style="#a1a1aa")
+                out.append(f"{short_lbl} {int(round(five_h_q.remaining_pct))}%", style="#a1a1aa")
                 out.append(" · ", style="#3f3f46")
                 out.append("7d ", style="#c4b5fd")
-                out.append_text(self._weekly_bar_text(rem_w, invert_severity=False))
+                out.append_text(self._weekly_bar_text(rem_w, invert_severity=False, width=4))
                 out.append(f" {int(round(rem_w))}%", style="#c4b5fd")
                 return out
 
@@ -338,34 +352,31 @@ class UsageTracker:
                 active_q = min(enabled, key=lambda q: q.remaining_pct) if enabled else quotas[0]
 
             q_pct = int(round(active_q.remaining_pct))
-            out.append(f"quota {q_pct}%", style="#a1a1aa")
+            out.append(f"q {q_pct}%", style="#a1a1aa")
             out.append(" · ", style="#3f3f46")
 
         totals = self.get_totals(key, now=now)
-        if totals.weekly_cost_usd > 0 or totals.short_cost_usd > 0:
-            pct = min(100.0, 100.0 * totals.weekly_cost_usd / weekly_budget_usd)
-            out.append(f"{short_lbl} {_format_usd(totals.short_cost_usd)}", style="#a1a1aa")
-            out.append(" · ", style="#3f3f46")
-            out.append("7d ", style="#c4b5fd")
-            out.append_text(self._weekly_bar_text(pct, invert_severity=True))
-            out.append(f" {_format_usd(totals.weekly_cost_usd)}", style="#c4b5fd")
-            return out
+        short_pct = min(100.0, 100.0 * totals.short_tokens / short_limit)
+        weekly_pct = min(100.0, 100.0 * totals.weekly_tokens / weekly_limit)
 
-        if totals.weekly_tokens > 0 or totals.short_tokens > 0:
-            pct = min(100.0, 100.0 * totals.weekly_tokens / 5_000_000.0)
-            out.append(f"{short_lbl} {_format_compact_tokens(totals.short_tokens)}", style="#a1a1aa")
-            out.append(" · ", style="#3f3f46")
-            out.append("7d ", style="#c4b5fd")
-            out.append_text(self._weekly_bar_text(pct, invert_severity=True))
-            out.append(f" {_format_compact_tokens(totals.weekly_tokens)}", style="#c4b5fd")
-            return out
+        if totals.short_tokens > 0:
+            short_style = (
+                "bold #f87171"
+                if short_pct >= 90
+                else ("bold #fbbf24" if short_pct >= 75 else "#a1a1aa")
+            )
+            out.append(
+                f"{short_lbl} {_format_compact_tokens(totals.short_tokens)} ({int(round(short_pct))}%)",
+                style=short_style,
+            )
+        else:
+            out.append(f"{short_lbl} 0%", style="#71717a")
 
-        zero_val = "$0.00" if key == "claude" else "0"
-        out.append(f"{short_lbl} {zero_val}", style="#71717a")
         out.append(" · ", style="#3f3f46")
-        out.append("7d ", style="#71717a")
-        out.append_text(self._weekly_bar_text(0.0, invert_severity=True))
-        out.append(f" {zero_val}", style="#71717a")
+        w_style = "#c4b5fd" if totals.weekly_tokens > 0 else "#71717a"
+        out.append("7d ", style=w_style)
+        out.append_text(self._weekly_bar_text(weekly_pct, invert_severity=True, width=4))
+        out.append(f" {int(round(weekly_pct))}%", style=w_style)
         return out
 
     def format_banner_summary(

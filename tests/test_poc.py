@@ -1994,7 +1994,7 @@ for line in sys.stdin:
 
         await pilot.press("m")
         await _wait_until(lambda: sess.done is True, timeout=4.0)
-        assert "✓ done" in _banner_text(banner)
+        assert "✓" in _banner_text(banner)
 
         await pilot.press("escape")
         await _wait_until(lambda: not isinstance(app.screen, SessionsModal), timeout=4.0)
@@ -2927,19 +2927,26 @@ async def test_status_banner_always_shows_5h_weekly_usage_without_context(
         await _wait_until(lambda: app.active_session is not None, timeout=4.0)
         await pilot.pause()
 
-        # Before any turn, 5h and 7d usage with progress bar are always visible and context gauge is absent
+        # Before any turn, 5h and 7d token limits with progress bar are visible, no $ cost, and context gauge is absent
         initial_banner = _banner_text(banner)
-        assert "5h $0.00" in initial_banner
-        assert "7d ▱▱▱▱▱ $0.00" in initial_banner
+        assert "5h 0%" in initial_banner
+        assert "7d ▱▱▱▱ 0%" in initial_banner
+        assert "$" not in initial_banner
         assert "ctx " not in initial_banner
 
         cmd_input = app.query_one("#command-input", CommandInput)
         cmd_input.focus()
         cmd_input.value = "hello"
         await pilot.press("enter")
-        await _wait_until(lambda: "5h $0.25" in _banner_text(banner), timeout=4.0)
-        assert "7d ▰▱▱▱▱ $0.25" in _banner_text(banner)
+        await _wait_until(lambda: "5h 1.5k (0%)" in _banner_text(banner), timeout=4.0)
+        assert "7d " in _banner_text(banner)
+        assert "$" not in _banner_text(banner)
         assert "ctx " not in _banner_text(banner)
+
+        # Adaptive label for agy uses 1d instead of 5h
+        agy_summary = app._usage_tracker.render_banner_usage("agy").plain
+        assert "1d " in agy_summary
+        assert "$" not in agy_summary
 
 
 async def test_agent_launcher_mode_picker_and_persistence(
