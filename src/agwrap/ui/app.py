@@ -15,7 +15,7 @@ from textual.containers import Horizontal, Vertical
 from textual.scrollbar import ScrollBar
 from textual.theme import Theme
 from textual.timer import Timer
-from textual.widgets import Footer, ListView, RichLog, Static, TextArea
+from textual.widgets import Footer, Input, ListView, RichLog, Static, TextArea
 
 from agwrap.adapters import ADAPTERS, WRAPPER_COMMANDS, AgentAdapter, AgentCommand
 from agwrap.files import fuzzy_match_files, list_workspace_files, load_settings, save_settings
@@ -386,6 +386,11 @@ class AgWrapApp(App[None]):
                 yield Static("", id="live-stream-preview", markup=False)
                 yield TurnStatusLine(id="turn-status", markup=False)
             with DiffExplorerPane(id="diff-pane"):
+                yield Input(
+                    id="diff-file-filter",
+                    placeholder="Filter files (Esc clear)...",
+                    compact=True,
+                )
                 yield ListView(id="file-list")
                 with Vertical(id="diff-content-col"):
                     yield Static("No file selected", id="diff-meta", markup=False)
@@ -1041,7 +1046,13 @@ class AgWrapApp(App[None]):
         if not file_lists:
             return
         file_list = file_lists.first(ListView)
-        files = self._repo_state.files
+        all_files = self._repo_state.files
+        filter_query = self._diff_filter_query()
+        files = (
+            [f for f in all_files if filter_query in f.path.lower()]
+            if filter_query
+            else all_files
+        )
 
         target_path = self._selected_path
         if target_path is None or not any(f.path == target_path for f in files):
@@ -1051,6 +1062,7 @@ class AgWrapApp(App[None]):
         max_items = 250
         visible_files = files[:max_items]
         list_sig = (
+            filter_query,
             len(files),
             tuple(
                 (f.path, f.status, f.staged, f.unstaged, f.untracked, f.additions, f.deletions)
@@ -1107,18 +1119,57 @@ class AgWrapApp(App[None]):
             self._last_selected_change_sig = selected_sig
             await self._render_selected_diff(selected_change)
 
+    def _diff_filter_query(self) -> str:
+        filters = self.query("#diff-file-filter")
+        if not filters:
+            return ""
+        return filters.first(Input).value.strip().lower()
+
+    async def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id == "diff-file-filter":
+            await self._render_file_list()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id == "diff-file-filter":
+            file_lists = self.query("#file-list")
+            if file_lists:
+                file_lists.first(ListView).focus()
+
     def _format_diff_meta_line(self, change: FileChange, hunk_count: int) -> str:
         active_cwd = str(self._active_cwd())
         hunk_label = "hunk" if hunk_count == 1 else "hunks"
         lang = detect_diff_language(change.path)
         lang_part = f"  ·  {lang}" if lang else ""
-        total_files = len(self._repo_state.files)
-        cap_note = f"  ·  showing 250/{total_files} files" if total_files > 250 else ""
+        all_files = self._repo_state.files
+        total_files = len(all_files)
+        filter_query = self._diff_filter_query()
+        if filter_query:
+            matched = sum(1 for f in all_files if filter_query in f.path.lower())
+            cap_note = f"  ·  filter {matched}/{total_files}"
+        elif total_files > 250:
+            cap_note = f"  ·  showing 250/{total_files} files"
+        else:
+            cap_note = ""
         line = f"{change.path}{lang_part}  ·  {hunk_count} {hunk_label}  ·  +{change.additions} -{change.deletions}{cap_note}"
         total_queued = sum(1 for c in self._diff_comments if c["cwd"] == active_cwd)
         if total_queued > 0:
             line += f"  ·  ◈ {total_queued} review (C)"
         return line
+
+    def _commented_hunk_indices(
+        self, path: str, cwd_str: str, hunks: list[DiffHunk]
+    ) -> set[int]:
+        headers = {h.header: idx for idx, h in enumerate(hunks)}
+        out: set[int] = set()
+        for c in self._diff_comments:
+            if c["path"] != path or c["cwd"] != cwd_str:
+                continue
+            hdr = c.get("hunk_header")
+            if isinstance(hdr, str) and hdr in headers:
+                out.add(headers[hdr])
+            elif isinstance(c.get("hunk_idx"), int):
+                out.add(int(c["hunk_idx"]))
+        return out
 
     def _redraw_current_diff_view(self) -> None:
         if self._unmounting or not self.is_running or not self._current_diff_text:
@@ -1133,11 +1184,7 @@ class AgWrapApp(App[None]):
         meta = diff_metas.first(Static)
         diff_view = diff_views.first(RichLog)
         active_cwd_str = str(self._active_cwd())
-        commented = {
-            int(c["hunk_idx"])
-            for c in self._diff_comments
-            if c["path"] == change.path and c["cwd"] == active_cwd_str
-        }
+        commented = self._commented_hunk_indices(change.path, active_cwd_str, self._current_hunks)
         rendered, hunk_lines = render_diff_with_hunks(
             self._current_diff_text,
             active_hunk_idx=self._current_hunk_idx,
@@ -1214,11 +1261,7 @@ class AgWrapApp(App[None]):
             active_hunk = -1
 
         active_cwd_str = str(active_cwd)
-        commented = {
-            int(c["hunk_idx"])
-            for c in self._diff_comments
-            if c["path"] == change.path and c["cwd"] == active_cwd_str
-        }
+        commented = self._commented_hunk_indices(change.path, active_cwd_str, hunk_lines_raw)
         rendered, hunk_lines = await asyncio.to_thread(
             render_diff_with_hunks,
             diff_text,
@@ -2654,7 +2697,36 @@ class AgWrapApp(App[None]):
             payload = blocks[-1].strip()
             label = "last code block"
         self.copy_to_clipboard(payload)
+        self.run_worker(self._copy_via_system_clipboard(payload), exclusive=False)
         self._write_wrapper_note(f"✓ Copied {label} ({len(payload)} chars).")
+
+    async def _copy_via_system_clipboard(self, payload: str) -> None:
+        import shutil
+
+        candidates = (
+            ["wl-copy"],
+            ["xclip", "-selection", "clipboard"],
+            ["xsel", "--clipboard", "--input"],
+            ["pbcopy"],
+        )
+        for cmd in candidates:
+            if shutil.which(cmd[0]) is None:
+                continue
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                await asyncio.wait_for(
+                    proc.communicate(payload.encode("utf-8", errors="replace")),
+                    timeout=1.5,
+                )
+                if proc.returncode == 0:
+                    return
+            except Exception:
+                continue
 
     def _turn_line_offsets(self) -> list[int]:
         stream = self.query_one("#agent-stream", RichLog)

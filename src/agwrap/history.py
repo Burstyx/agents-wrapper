@@ -1048,3 +1048,27 @@ def load_conversation_history_turns(
     fallback = load_conversation_preview(adapter, cid, cwd)
     return fallback[-max_turns:] if fallback else []
 
+
+def load_conversation_model(adapter: str, conversation_id: str, cwd: Path) -> str | None:
+    """Return the last known model slug for a saved conversation, if available."""
+    cid = (conversation_id or "").strip()
+    if not cid:
+        return None
+    for snap in _read_all_snapshots():
+        if snap.adapter == adapter and snap.id == cid and snap.model:
+            return snap.model
+    if adapter == "claude":
+        projects_dir = _claude_projects_dir()
+        if projects_dir.is_dir():
+            cand = projects_dir / encode_claude_project_dir(cwd) / f"{cid}.jsonl"
+            if cand.is_file():
+                parsed = _parse_claude_jsonl(cand)
+                if parsed and parsed.model:
+                    return parsed.model
+            for jf in projects_dir.glob(f"*/{cid}.jsonl"):
+                parsed = _parse_claude_jsonl(jf)
+                if parsed and parsed.model:
+                    return parsed.model
+    return None
+
+

@@ -3160,4 +3160,142 @@ async def test_inline_shell_command_execution(
         await _wait_until(lambda: "exit 7" in _stream_text(stream), timeout=4.0)
 
 
+@pytest.mark.asyncio
+async def test_monkey_fix_narrow_status_banner_keeps_right_segment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from io import StringIO
+    from rich.console import Console
+    from agwrap.git_diff import RepoState
+
+    monkeypatch.setenv("AGWRAP_CONFIG_DIR", str(tmp_path / "cfg"))
+    app = AgWrapApp(
+        adapter=ADAPTERS["claude"],
+        cmd=[sys.executable, "-c", "import sys; sys.stdin.read()"],
+        cwd=tmp_path,
+        open_launcher=False,
+    )
+    async with app.run_test(size=(70, 24)) as pilot:
+        await _wait_until(lambda: app.active_session is not None, timeout=4.0)
+        banner = app.query_one("#status-banner", StatusBanner)
+        repo = RepoState(
+            root=tmp_path,
+            is_git_repo=True,
+            branch="feature/super-long-branch-name",
+            files=[],
+        )
+        banner.update_status(
+            "very-long-session-title-for-narrow-terminal",
+            "Codex",
+            AgentState.IDLE,
+            1234,
+            repo,
+            model="gpt-5.4-very-long-model-name",
+            permission_mode="yolo",
+            usage_summary="5h 42% · 7d 18%",
+        )
+        await pilot.pause()
+        buf = StringIO()
+        console = Console(file=buf, width=70, force_terminal=False)
+        console.print(banner.content)
+        rendered = buf.getvalue()
+        assert "5h 42%" in rendered
+        assert "7d 18%" in rendered
+
+
+@pytest.mark.asyncio
+async def test_monkey_fix_diff_file_filter_and_hunk_header_matching(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AGWRAP_CONFIG_DIR", str(tmp_path / "cfg"))
+    (tmp_path / "alpha.py").write_text("print('a')\n", encoding="utf-8")
+    (tmp_path / "beta.py").write_text("print('b')\n", encoding="utf-8")
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@e.com"], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=tmp_path, check=True, capture_output=True)
+    (tmp_path / "alpha.py").write_text("print('a2')\n", encoding="utf-8")
+    (tmp_path / "beta.py").write_text("print('b2')\n", encoding="utf-8")
+
+    app = AgWrapApp(
+        adapter=ADAPTERS["claude"],
+        cmd=[sys.executable, "-c", "import sys; sys.stdin.read()"],
+        cwd=tmp_path,
+        open_launcher=False,
+    )
+    async with app.run_test(size=(100, 30)) as pilot:
+        await _wait_until(lambda: app.active_session is not None, timeout=4.0)
+        await app.refresh_git_state()
+        await _wait_until(lambda: len(app._repo_state.files) == 2, timeout=4.0)
+
+        # Open diff pane and trigger '/' filter
+        await pilot.press("f2")
+        await pilot.pause()
+        await pilot.press("slash")
+        await pilot.pause()
+        filter_inp = app.query_one("#diff-file-filter", Input)
+        assert filter_inp.has_class("visible")
+        assert app.focused is filter_inp
+
+        filter_inp.value = "beta"
+        await _wait_until(
+            lambda: len(app.query_one("#file-list", ListView).children) == 1,
+            timeout=3.0,
+        )
+        assert app._selected_path == "beta.py"
+
+        # Escape clears non-empty filter, second Escape hides it and focuses file-list
+        await pilot.press("escape")
+        await pilot.pause()
+        assert filter_inp.value == ""
+        await pilot.press("escape")
+        await pilot.pause()
+        assert not filter_inp.has_class("visible")
+        assert app.focused is app.query_one("#file-list", ListView)
+
+        # Hunk header matching survives shifted hunk_idx
+        from agwrap.git_diff import DiffHunk
+
+        app._diff_comments.append(
+            {
+                "cwd": str(app._active_cwd()),
+                "path": "beta.py",
+                "hunk_idx": 0,
+                "hunk_header": "@@ -10,2 +10,3 @@",
+                "comment": "check this",
+            }
+        )
+        hunks = [
+            DiffHunk(header="@@ -1,2 +1,2 @@", old_start=1, old_count=2, new_start=1, new_count=2, lines=[]),
+            DiffHunk(header="@@ -10,2 +10,3 @@", old_start=10, old_count=2, new_start=10, new_count=3, lines=[]),
+        ]
+        matched = app._commented_hunk_indices("beta.py", str(app._active_cwd()), hunks)
+        assert matched == {1}
+
+
+def test_monkey_fix_load_conversation_model(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from agwrap.history import encode_claude_project_dir, load_conversation_model
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("AGWRAP_CONFIG_DIR", str(tmp_path / "cfg"))
+    proj_dir = tmp_path / ".claude" / "projects" / encode_claude_project_dir(tmp_path)
+    proj_dir.mkdir(parents=True)
+    session_file = proj_dir / "conv-xyz.jsonl"
+    session_file.write_text(
+        json.dumps(
+            {
+                "type": "assistant",
+                "sessionId": "conv-xyz",
+                "cwd": str(tmp_path),
+                "message": {"model": "claude-sonnet-4-5", "content": [{"type": "text", "text": "hi"}]},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    assert load_conversation_model("claude", "conv-xyz", tmp_path) == "claude-sonnet-4-5"
+
+
+
 

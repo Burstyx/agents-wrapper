@@ -156,10 +156,10 @@ class StatusBanner(Static):
     ) -> None:
         del pid, transport_label, context_pct, context_tokens, context_window
         grid = Table.grid(expand=True)
-        grid.add_column(justify="left", ratio=1)
-        grid.add_column(justify="right", ratio=1)
+        grid.add_column(justify="left", ratio=1, no_wrap=True, overflow="ellipsis")
+        grid.add_column(justify="right", no_wrap=True)
 
-        left = Text(no_wrap=True)
+        left = Text(no_wrap=True, overflow="ellipsis")
         left.append("◈ ", style="bold #a78bfa")
         left.append("agwrap", style="bold #f4f4f5")
         if session_title:
@@ -720,6 +720,7 @@ class DiffExplorerPane(Vertical):
         Binding("p", "prev_hunk", "Prev Hunk"),
         Binding("f", "toggle_fullscreen", "Fullscreen"),
         Binding("r", "refresh_diffs", "Refresh"),
+        Binding("slash", "filter_files", "Filter", show=False),
         Binding("escape", "exit_diff", "Back"),
     ]
 
@@ -759,7 +760,21 @@ class DiffExplorerPane(Vertical):
     class ExitDiffRequested(Message):
         pass
 
+    def _filter_focused(self) -> bool:
+        filters = self.query("#diff-file-filter")
+        return bool(filters and filters.first(Input).has_focus)
+
+    def action_filter_files(self) -> None:
+        filters = self.query("#diff-file-filter")
+        if not filters:
+            return
+        inp = filters.first(Input)
+        inp.add_class("visible")
+        inp.focus()
+
     def action_move_down(self) -> None:
+        if self._filter_focused():
+            return
         fl = self.query_one("#file-list", ListView)
         if self.app.focused is fl:
             fl.action_cursor_down()
@@ -768,6 +783,8 @@ class DiffExplorerPane(Vertical):
             dv.scroll_to(y=dv.scroll_offset.y + 3, animate=False)
 
     def action_move_up(self) -> None:
+        if self._filter_focused():
+            return
         fl = self.query_one("#file-list", ListView)
         if self.app.focused is fl:
             fl.action_cursor_up()
@@ -823,6 +840,14 @@ class DiffExplorerPane(Vertical):
         self.post_message(self.FullscreenToggleRequested())
 
     def action_exit_diff(self) -> None:
+        if self._filter_focused():
+            inp = self.query_one("#diff-file-filter", Input)
+            if inp.value:
+                inp.value = ""
+            else:
+                inp.remove_class("visible")
+                self.query_one("#file-list", ListView).focus()
+            return
         self.post_message(self.ExitDiffRequested())
 
 

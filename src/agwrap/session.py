@@ -39,6 +39,7 @@ from agwrap.events import (
 from agwrap.history import (
     PreviewTurn,
     load_conversation_history_turns,
+    load_conversation_model,
     load_conversation_preview,
     record_conversation_snapshot,
     rename_conversation,
@@ -366,6 +367,8 @@ class AgentSession:
             f"Session «{self.title}» [{self.adapter.name}/{self.transport.transport_name}] -> {' '.join(self.cmd)}"
         )
         if self.resume_id:
+            if not self.model:
+                self.model = load_conversation_model(self.adapter.name, self.resume_id, self.cwd)
             recap = load_conversation_history_turns(
                 self.adapter.name, self.resume_id, self.cwd
             ) or (list(self._initial_preview) if self._initial_preview else [])
@@ -488,6 +491,8 @@ class AgentSession:
         self.pending_permission = None
         self.pending_question = None
         self.append_note(f"Resuming conversation {cid[:12]}…")
+        if not self.model:
+            self.model = load_conversation_model(self.adapter.name, cid, self.cwd)
         recap = load_conversation_history_turns(self.adapter.name, cid, self.cwd) or (
             list(preview) if preview is not None else []
         )

@@ -105,6 +105,20 @@ Screen {
     layout: horizontal;
 }
 
+#diff-file-filter {
+    display: none;
+    height: 1;
+    min-height: 1;
+    margin: 0 1;
+    border: none;
+    background: #18181b;
+    color: #e4e4e7;
+}
+
+#diff-file-filter.visible {
+    display: block;
+}
+
 #file-list {
     height: 26%;
     min-height: 4;
