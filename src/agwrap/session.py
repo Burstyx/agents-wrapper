@@ -553,6 +553,15 @@ class AgentSession:
             await self.resume_conversation(arg)
             return
 
+        if head == "/rename":
+            self.append_user_echo(text)
+            if not arg:
+                self.append_note("Usage: /rename <title>", error=True)
+                return
+            self.rename(arg)
+            self.append_note(f"Session renamed to '{self.title}'.")
+            return
+
         if head == "/usage" and self.adapter.name == "claude":
             self.append_user_echo(text)
             self.append_usage_card(title="Claude Code Usage")

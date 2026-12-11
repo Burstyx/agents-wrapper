@@ -3045,3 +3045,10 @@ async def test_ux_turn_boundaries_drafts_copy_and_navigation(
         await pilot.pause()
         assert cmd_input.value == "draft for session 2"
 
+        # Test /rename updates session title and StatusBanner
+        cmd_input.value = "/rename MyRenamedSession"
+        await pilot.press("enter")
+        await _wait_until(lambda: s2.title == "MyRenamedSession", timeout=4.0)
+        assert "MyRenamedSession" in _banner_text(app.query_one("#status-banner", StatusBanner))
+        assert "Session renamed to 'MyRenamedSession'." in _stream_text(stream)
+
