@@ -18,6 +18,7 @@ from textual.timer import Timer
 from textual.widgets import Footer, Input, ListView, RichLog, Static, TextArea
 
 from agwrap.adapters import ADAPTERS, WRAPPER_COMMANDS, AgentAdapter, AgentCommand
+from agwrap.async_ops import run_bg, submit_io
 from agwrap.files import fuzzy_match_files, list_workspace_files, load_settings, save_settings
 from agwrap.git_diff import (
     DiffHunk,
@@ -449,12 +450,16 @@ class AgWrapApp(App[None]):
                 )
         yield Footer()
 
+    async def _init_workspace_files(self) -> None:
+        self._workspace_files = await list_workspace_files(self._active_cwd())
+        self._workspace_files_ts = time.monotonic()
+
     async def on_mount(self) -> None:
         self._apply_diff_state(open=False, fullscreen=False)
         self._apply_checklist_state(open=False, fullscreen=False)
-        await self._reload_checklist_from_disk(force=True)
-        await self.refresh_git_state(force=True)
-        self._workspace_files = await list_workspace_files(self._active_cwd())
+        self.run_worker(self._reload_checklist_from_disk(force=True), exclusive=False)
+        self.run_worker(self.refresh_git_state(force=True), exclusive=False)
+        self.run_worker(self._init_workspace_files(), exclusive=False)
         self._poll_timer = self.set_interval(3.0, self._periodic_git_poll)
 
         if self._initial_adapter is not None and not self._open_launcher:
@@ -672,7 +677,7 @@ class AgWrapApp(App[None]):
             for s in self.sessions
         )
         if any_bg_active and self._banner_timer is None:
-            self._banner_timer = self.set_interval(0.2, self._on_banner_tick)
+            self._banner_timer = self.set_interval(0.35, self._on_banner_tick)
         elif not any_bg_active and self._banner_timer is not None:
             self._banner_timer.stop()
             self._banner_timer = None
@@ -771,7 +776,8 @@ class AgWrapApp(App[None]):
                 self.call_later(self.refresh_git_state, True, True)
 
         if kind == "turn_done":
-            self._usage_tracker.record_turn(
+            submit_io(
+                self._usage_tracker.record_turn,
                 session.adapter.name,
                 tokens=session.last_turn_tokens,
                 cost_usd=session.last_turn_cost_usd,
@@ -1962,45 +1968,60 @@ class AgWrapApp(App[None]):
 
     async def _save_and_render_checklist(self, selected_index: int | None = None) -> None:
         path = checklist_file_for_cwd(self._active_cwd())
-        save_checklist(path, self._checklist_items)
-        try:
-            self._checklist_mtime = path.stat().st_mtime
-        except OSError:
-            self._checklist_mtime = 0.0
+        items_copy = list(self._checklist_items)
+
+        def _persist() -> float:
+            save_checklist(path, items_copy)
+            try:
+                return path.stat().st_mtime
+            except OSError:
+                return 0.0
+
+        self._checklist_mtime = await run_bg(_persist)
         await self._render_checklist(selected_index=selected_index)
 
     async def _reload_checklist_from_disk(self, *, force: bool = False) -> None:
         path = checklist_file_for_cwd(self._active_cwd())
-        try:
-            mtime = path.stat().st_mtime if path.is_file() else 0.0
-        except OSError:
-            mtime = 0.0
-        if not force and mtime == self._checklist_mtime:
+
+        def _load_if_changed() -> tuple[float, list[ChecklistItem]] | None:
+            try:
+                mtime = path.stat().st_mtime if path.is_file() else 0.0
+            except OSError:
+                mtime = 0.0
+            if not force and mtime == self._checklist_mtime:
+                return None
+            return mtime, load_checklist(path)
+
+        res = await run_bg(_load_if_changed)
+        if res is None:
             return
-        self._checklist_mtime = mtime
-        self._checklist_items = load_checklist(path)
+        self._checklist_mtime, self._checklist_items = res
         await self._render_checklist()
 
     async def _apply_agent_checklist_events(self, session_cwd: Path, events_list: list[Any]) -> None:
         path = checklist_file_for_cwd(session_cwd)
-        current = (
-            list(self._checklist_items)
-            if session_cwd.resolve() == self._active_cwd().resolve()
-            else load_checklist(path)
-        )
-        for ev in events_list:
-            current = apply_agent_checklist_update(
-                current,
-                mode=getattr(ev, "mode", "replace"),
-                raw_items=getattr(ev, "items", []) or [],
-            )
-        save_checklist(path, current)
+        same_cwd = session_cwd.resolve() == self._active_cwd().resolve()
+        seed_items = list(self._checklist_items) if same_cwd else None
+
+        def _apply_and_save() -> tuple[list[ChecklistItem], float]:
+            current = seed_items if seed_items is not None else load_checklist(path)
+            for ev in events_list:
+                current = apply_agent_checklist_update(
+                    current,
+                    mode=getattr(ev, "mode", "replace"),
+                    raw_items=getattr(ev, "items", []) or [],
+                )
+            save_checklist(path, current)
+            try:
+                mtime = path.stat().st_mtime
+            except OSError:
+                mtime = 0.0
+            return current, mtime
+
+        current, mtime = await run_bg(_apply_and_save)
         if session_cwd.resolve() == self._active_cwd().resolve():
             self._checklist_items = current
-            try:
-                self._checklist_mtime = path.stat().st_mtime
-            except OSError:
-                self._checklist_mtime = 0.0
+            self._checklist_mtime = mtime
             await self._render_checklist()
 
     async def _add_checklist_item(self, title: str) -> None:
@@ -2022,8 +2043,9 @@ class AgWrapApp(App[None]):
             self._write_wrapper_note("No active session.", error=True)
             return
         path = checklist_file_for_cwd(self._active_cwd())
-        save_checklist(path, self._checklist_items)
-        prompt = format_checklist_for_agent(self._checklist_items, path)
+        items_copy = list(self._checklist_items)
+        await run_bg(save_checklist, path, items_copy)
+        prompt = format_checklist_for_agent(items_copy, path)
         await sess.send_user_input(prompt)
         self.query_one("#command-input", CommandInput).focus()
 

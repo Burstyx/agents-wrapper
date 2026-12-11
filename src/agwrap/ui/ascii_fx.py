@@ -420,7 +420,7 @@ class AtmosphericRichLog(RichLog):
 
     def _ensure_timer(self) -> None:
         if self._timer is None:
-            self._timer = self.set_interval(0.055, self._advance_frame)
+            self._timer = self.set_interval(0.10, self._advance_frame)
 
     def _stop_timer(self) -> None:
         if self._timer is not None:

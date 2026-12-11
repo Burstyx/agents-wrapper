@@ -3434,6 +3434,23 @@ async def test_checklist_pane_toggle_user_edit_and_agent_sync(
         assert app.focused is app.query_one("#command-input", CommandInput)
 
 
+@pytest.mark.asyncio
+async def test_async_ops_background_threading() -> None:
+    import threading
+    from agwrap.async_ops import run_bg, submit_io
+
+    main_tid = threading.get_ident()
+    bg_tid = await run_bg(threading.get_ident)
+    assert bg_tid != main_tid
+
+    order: list[int] = []
+    futs = [submit_io(order.append, i) for i in range(10)]
+    for fut in futs:
+        fut.result(timeout=2.0)
+    assert order == list(range(10))
+
+
+
 
 
 

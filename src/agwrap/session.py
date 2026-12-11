@@ -18,6 +18,7 @@ from agwrap.adapters import (
     get_permission_mode_info,
     resolve_permission_mode,
 )
+from agwrap.async_ops import run_bg, submit_io
 from agwrap.checklist import checklist_file_for_cwd
 from agwrap.events import (
     ActivityEvent,
@@ -352,14 +353,15 @@ class AgentSession:
         if not cid:
             return
         index_cwd = self.worktree_root or self.cwd
-        record_conversation_snapshot(
+        submit_io(
+            record_conversation_snapshot,
             cid,
             self.adapter.name,
             index_cwd,
             title=(self.title if self._custom_title else self._conv_title),
             model=self.model,
             git_branch=self.worktree_branch,
-            preview=self._recent_turns,
+            preview=list(self._recent_turns),
             turns=self._turn_count,
             done=self.done,
             force_title=force_title,
@@ -372,9 +374,16 @@ class AgentSession:
         )
         if self.resume_id:
             if not self.model:
-                self.model = load_conversation_model(self.adapter.name, self.resume_id, self.cwd)
-            recap = load_conversation_history_turns(
-                self.adapter.name, self.resume_id, self.cwd
+                self.model = await run_bg(
+                    load_conversation_model, self.adapter.name, self.resume_id, self.cwd
+                )
+            recap = (
+                await run_bg(
+                    load_conversation_history_turns,
+                    self.adapter.name,
+                    self.resume_id,
+                    self.cwd,
+                )
             ) or (list(self._initial_preview) if self._initial_preview else [])
             if recap:
                 self._recent_turns = list(recap)[-6:]
@@ -496,10 +505,14 @@ class AgentSession:
         self.pending_question = None
         self.append_note(f"Resuming conversation {cid[:12]}…")
         if not self.model:
-            self.model = load_conversation_model(self.adapter.name, cid, self.cwd)
-        recap = load_conversation_history_turns(self.adapter.name, cid, self.cwd) or (
-            list(preview) if preview is not None else []
-        )
+            self.model = await run_bg(
+                load_conversation_model, self.adapter.name, cid, self.cwd
+            )
+        recap = (
+            await run_bg(
+                load_conversation_history_turns, self.adapter.name, cid, self.cwd
+            )
+        ) or (list(preview) if preview is not None else [])
         if recap:
             self._recent_turns = list(recap)[-6:]
             self.append_resume_recap(cid, recap)

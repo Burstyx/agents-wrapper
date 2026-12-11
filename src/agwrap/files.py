@@ -7,6 +7,8 @@ import json
 import os
 from pathlib import Path
 
+from agwrap.async_ops import run_bg
+
 _SKIP_DIRS = {
     ".git",
     ".venv",
@@ -23,8 +25,22 @@ _SKIP_DIRS = {
 }
 
 
+def _walk_workspace_files(cwd: Path, limit: int = 3000) -> list[str]:
+    results: list[str] = []
+    root = Path(cwd).resolve()
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS)
+        rel_dir = Path(dirpath).relative_to(root)
+        for fname in sorted(filenames):
+            rel = str(fname) if str(rel_dir) == "." else str(rel_dir / fname)
+            results.append(rel.replace("\\", "/"))
+            if len(results) >= limit:
+                return results
+    return results
+
+
 async def list_workspace_files(cwd: Path, limit: int = 3000) -> list[str]:
-    """List relative workspace files via `git ls-files`, falling back to os.walk."""
+    """List relative workspace files via `git ls-files`, falling back to threaded os.walk."""
     try:
         proc = await asyncio.create_subprocess_exec(
             "git",
@@ -50,17 +66,7 @@ async def list_workspace_files(cwd: Path, limit: int = 3000) -> list[str]:
     except Exception:
         pass
 
-    results: list[str] = []
-    root = Path(cwd).resolve()
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS)
-        rel_dir = Path(dirpath).relative_to(root)
-        for fname in sorted(filenames):
-            rel = str(fname) if str(rel_dir) == "." else str(rel_dir / fname)
-            results.append(rel.replace("\\", "/"))
-            if len(results) >= limit:
-                return results
-    return results
+    return await run_bg(_walk_workspace_files, cwd, limit)
 
 
 def _is_subsequence(needle: str, haystack: str) -> bool:

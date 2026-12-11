@@ -28,6 +28,7 @@ from agwrap.adapters import (
     detect_installed_adapters,
     get_permission_mode_info,
 )
+from agwrap.async_ops import submit_io
 from agwrap.checklist import ChecklistItem
 from agwrap.events import AskUserQuestionEvent, PermissionRequestEvent
 from agwrap.files import (
@@ -2778,7 +2779,7 @@ class CommandInput(TextArea):
             return
         if not self._history or self._history[-1] != cleaned:
             self._history.append(cleaned)
-        append_prompt_history(cleaned)
+        submit_io(append_prompt_history, cleaned)
         self._history_idx = -1
         self._draft = ""
 
