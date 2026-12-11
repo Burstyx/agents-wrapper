@@ -2462,8 +2462,7 @@ class AgWrapApp(App[None]):
         if self._diff_focused() or self._checklist_focused():
             return
         sess = self.active_session
-        inp = self.query_one("#command-input", CommandInput)
-        if sess is not None and sess.state in ACTIVE_STATES and not inp.value.strip():
+        if sess is not None and sess.state in ACTIVE_STATES:
             self.run_worker(sess.interrupt_turn(), exclusive=False)
 
     def action_toggle_thinking(self) -> None:
@@ -3114,6 +3113,10 @@ class AgWrapApp(App[None]):
         selected = self._current_selected_text()
         if selected:
             self._copy_text_to_clipboard(selected, label="selection")
+            return
+        sess = self.active_session
+        if sess is not None and sess.state in ACTIVE_STATES:
+            self.run_worker(sess.interrupt_turn(), exclusive=False)
 
     def action_copy_last(self) -> None:
         selected = self._current_selected_text()

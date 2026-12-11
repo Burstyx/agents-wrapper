@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import time
 from dataclasses import dataclass
 from datetime import datetime
@@ -159,11 +160,27 @@ class UsageTracker:
         override = os.environ.get("CLAUDE_CONFIG_DIR")
         base = Path(override).expanduser() if override else (Path.home() / ".claude")
         creds_path = base / ".credentials.json"
-        if not creds_path.is_file():
-            return []
-        try:
-            creds = json.loads(creds_path.read_text(encoding="utf-8", errors="replace"))
-        except Exception:
+        creds: Any = None
+        if creds_path.is_file():
+            try:
+                creds = json.loads(creds_path.read_text(encoding="utf-8", errors="replace"))
+            except Exception:
+                creds = None
+        if creds is None and sys.platform == "darwin":
+            try:
+                import subprocess
+
+                proc = subprocess.run(
+                    ["security", "find-generic-password", "-s", "Claude Code-credentials", "-w"],
+                    capture_output=True,
+                    text=True,
+                    timeout=4.0,
+                )
+                if proc.returncode == 0 and proc.stdout.strip():
+                    creds = json.loads(proc.stdout.strip())
+            except Exception:
+                creds = None
+        if creds is None:
             return []
         oauth = creds.get("claudeAiOauth") if isinstance(creds, dict) else None
         if not isinstance(oauth, dict):
