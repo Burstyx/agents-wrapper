@@ -399,14 +399,27 @@ ConfirmRevertModal, PermissionModal, PermissionModeModal, ResumeConversationModa
     margin: 1 0;
 }
 
-#comment-preview {
-    background: transparent;
+#comment-file-meta {
     color: #a1a1aa;
+    margin: 0 0 1 0;
+}
+
+#comment-input {
+    min-height: 4;
+    max-height: 10;
+    background: #18181b;
+    color: #f4f4f5;
     border: round #27272a;
     padding: 0 1;
-    margin: 1 0;
-    max-height: 9;
-    overflow-y: auto;
+    margin-bottom: 1;
+}
+
+#comment-input:focus {
+    border: round #a78bfa;
+}
+
+#comment-input .text-area--placeholder {
+    color: #71717a;
 }
 
 #ship-summary {

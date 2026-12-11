@@ -1954,50 +1954,67 @@ class ConfirmRevertModal(ModalScreen[bool]):
 
 
 class DiffCommentModal(ModalScreen[tuple[str, str] | None]):
-    """100% keyboard-first modal to annotate a diff hunk for agent review."""
+    """100% keyboard-first modal to annotate a modified file for agent review."""
 
     BINDINGS = [
         Binding("ctrl+a", "queue_comment", "Queue", show=False, priority=True),
-        Binding("escape", "cancel", "Cancel", show=False),
+        Binding("escape", "cancel", "Cancel", show=False, priority=True),
     ]
 
-    def __init__(self, path: str, hunk_header: str, preview_lines: list[str]) -> None:
+    def __init__(
+        self,
+        path: str,
+        *,
+        additions: int = 0,
+        deletions: int = 0,
+        status_label: str = "",
+    ) -> None:
         super().__init__()
         self._path = path
-        self._hunk_header = hunk_header
-        self._preview_lines = preview_lines[:6]
+        self._additions = additions
+        self._deletions = deletions
+        self._status_label = status_label
 
     def compose(self):
-        preview_raw = "\n".join([self._hunk_header, *self._preview_lines])
-        preview_rich, _ = render_diff_with_hunks(preview_raw, file_path=self._path)
+        meta_parts = ["Scope: entire file", f"+{self._additions} -{self._deletions}"]
+        if self._status_label:
+            meta_parts.append(self._status_label)
         with Vertical(id="comment-dialog"):
             yield Static(
                 f"◈ Review comment · {self._path}",
                 id="comment-title",
                 markup=False,
             )
-            yield Static(preview_rich, id="comment-preview")
-            yield Input(
+            yield Static(
+                "  ·  ".join(meta_parts),
+                id="comment-file-meta",
+                markup=False,
+            )
+            yield CommandInput(
                 id="comment-input",
-                placeholder="Explain what needs to change (Enter = send · Ctrl+A = add to batch · Esc = cancel)…",
-                compact=True,
+                placeholder="Explain what needs to change in this file (Shift+Enter = newline · Enter = send · Ctrl+A = batch)…",
+                min_height=4,
+                max_height=10,
+                enable_history=False,
             )
             yield Static(
-                "Enter send immediately  ·  Ctrl+A add to batch (C to send all)  ·  Esc cancel",
+                "Enter send immediately  ·  Shift+Enter newline  ·  Ctrl+A add to batch (C send all)  ·  Esc cancel",
                 classes="modal-hints",
                 markup=False,
             )
 
     def on_mount(self) -> None:
-        self.query_one("#comment-input", Input).focus()
+        inp = self.query_one("#comment-input", CommandInput)
+        inp.sync_height()
+        inp.focus()
 
-    def on_input_submitted(self, event: Input.Submitted) -> None:
+    def on_command_input_submitted(self, event: CommandInput.Submitted) -> None:
         if event.input.id == "comment-input":
             text = event.value.strip()
             self.dismiss(("send", text) if text else None)
 
     def action_queue_comment(self) -> None:
-        text = self.query_one("#comment-input", Input).value.strip()
+        text = self.query_one("#comment-input", CommandInput).value.strip()
         if text:
             self.dismiss(("queue", text))
 
@@ -2717,7 +2734,14 @@ class CommandInput(TextArea):
     class TabComplete(Message):
         """Posted when user presses Tab inside the prompt."""
 
-    def __init__(self, **kwargs) -> None:
+    def __init__(
+        self,
+        *,
+        min_height: int = 1,
+        max_height: int = 6,
+        enable_history: bool = True,
+        **kwargs,
+    ) -> None:
         kwargs.setdefault("soft_wrap", True)
         kwargs.setdefault("show_line_numbers", False)
         kwargs.setdefault("highlight_cursor_line", False)
@@ -2725,7 +2749,10 @@ class CommandInput(TextArea):
         kwargs.setdefault("theme", "css")
         kwargs.setdefault("compact", True)
         super().__init__(**kwargs)
-        self._history: list[str] = load_prompt_history()
+        self._min_height = max(1, min_height)
+        self._max_height = max(self._min_height, max_height)
+        self._enable_history = enable_history
+        self._history: list[str] = load_prompt_history() if enable_history else []
         self._history_idx: int = -1
         self._draft: str = ""
 
@@ -2766,7 +2793,7 @@ class CommandInput(TextArea):
             line_count = wrapped_h
         else:
             line_count = max(1, self.text.count("\n") + 1)
-        target_h = min(6, max(1, line_count))
+        target_h = min(self._max_height, max(self._min_height, line_count))
         self.styles.height = target_h
 
     def on_resize(self, _event: events.Resize) -> None:

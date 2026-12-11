@@ -2684,24 +2684,27 @@ class AgWrapApp(App[None]):
         await self.refresh_git_state(force=True)
 
     def action_comment_hunk(self) -> None:
-        cur = self._active_hunk()
-        if cur is None:
-            self._write_wrapper_note("No hunk selected to comment on.", error=True)
+        change = next(
+            (f for f in self._repo_state.files if f.path == self._selected_path),
+            None,
+        )
+        if change is None:
+            self._write_wrapper_note("No file selected to comment on.", error=True)
             return
-        change, hunk_idx, hunk = cur
+        cur = self._active_hunk()
+        hunk_idx = cur[1] if cur is not None else 0
+        hunk_header = cur[2].header if cur is not None else ""
         active_cwd_str = str(self._active_cwd())
 
         def _on_comment(result: tuple[str, str] | None) -> None:
             if self._unmounting or not result:
                 return
             mode, comment_text = result
-            snippet = "\n".join(hunk.lines[:6])
             self._diff_comments.append(
                 {
                     "path": change.path,
                     "hunk_idx": hunk_idx,
-                    "hunk_header": hunk.header,
-                    "snippet": snippet,
+                    "hunk_header": hunk_header,
                     "comment": comment_text,
                     "cwd": active_cwd_str,
                 }
@@ -2711,11 +2714,16 @@ class AgWrapApp(App[None]):
                 self.run_worker(self._send_diff_review_comments(), exclusive=False)
             else:
                 self._write_wrapper_note(
-                    f"Comment added on {change.path} ({hunk.header}) · C to send."
+                    f"Comment added on {change.path} · C to send."
                 )
 
         self.push_screen(
-            DiffCommentModal(change.path, hunk.header, hunk.lines[:6]),
+            DiffCommentModal(
+                change.path,
+                additions=change.additions,
+                deletions=change.deletions,
+                status_label=change.status,
+            ),
             _on_comment,
         )
 
@@ -2727,7 +2735,7 @@ class AgWrapApp(App[None]):
         pending = [c for c in self._diff_comments if c["cwd"] == active_cwd_str]
         if not pending:
             self._write_wrapper_note(
-                "No pending review comments (press 'c' on a hunk).",
+                "No pending review comments (press 'c' on a file).",
                 error=True,
             )
             return
@@ -2736,12 +2744,9 @@ class AgWrapApp(App[None]):
             self._write_wrapper_note("No active session to send review.", error=True)
             return
 
-        lines = ["Please fix these points from my diff review:"]
+        lines = ["Please fix these points from my file review:"]
         for i, item in enumerate(pending, start=1):
-            lines.append(f"\n### {i}. {item['path']} ({item['hunk_header']})")
-            snippet = str(item.get("snippet") or "").strip()
-            if snippet:
-                lines.append("```diff\n" + snippet + "\n```")
+            lines.append(f"\n### {i}. {item['path']}")
             lines.append(f"Comment: {item['comment']}")
         prompt = "\n".join(lines)
 

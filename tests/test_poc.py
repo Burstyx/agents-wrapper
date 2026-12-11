@@ -2306,7 +2306,7 @@ for line in sys.stdin:
         await pilot.press("c")
         await _wait_until(lambda: isinstance(app.screen, DiffCommentModal), timeout=4.0)
         assert len(app.screen.query("Button")) == 0
-        app.screen.query_one("#comment-input", Input).value = "Rename top line"
+        app.screen.query_one("#comment-input", CommandInput).value = "Rename top line"
         await pilot.press("ctrl+a")
         await _wait_until(lambda: not isinstance(app.screen, DiffCommentModal), timeout=4.0)
         await pilot.pause()
@@ -2317,7 +2317,7 @@ for line in sys.stdin:
         await pilot.press("n")
         await pilot.press("c")
         await _wait_until(lambda: isinstance(app.screen, DiffCommentModal), timeout=4.0)
-        app.screen.query_one("#comment-input", Input).value = "Refactor bottom line"
+        app.screen.query_one("#comment-input", CommandInput).value = "Refactor bottom line\nAdd docstring"
         await pilot.press("enter")
         await _wait_until(lambda: not isinstance(app.screen, DiffCommentModal), timeout=4.0)
 
@@ -2325,7 +2325,8 @@ for line in sys.stdin:
         sent = json.loads(prompts_log.read_text(encoding="utf-8"))[-1]
         assert "hunk_demo.py" in sent
         assert "Rename top line" in sent
-        assert "Refactor bottom line" in sent
+        assert "Refactor bottom line\nAdd docstring" in sent
+        assert "```diff" not in sent
         assert "◈ 1 review" not in str(diff_meta.render())
 
 
@@ -2660,11 +2661,11 @@ for line in sys.stdin:
         diff_view.focus()
         await pilot.press("c")
         await _wait_until(lambda: isinstance(app.screen, DiffCommentModal), timeout=4.0)
-        preview_widget = app.screen.query_one("#comment-preview", Static)
-        from rich.text import Text as RichText
-
-        assert isinstance(preview_widget.content, RichText)
-        assert len(preview_widget.content.spans) > 0
+        assert len(app.screen.query("#comment-preview")) == 0
+        meta_widget = app.screen.query_one("#comment-file-meta", Static)
+        assert "Scope: entire file" in str(meta_widget.content)
+        comment_inp = app.screen.query_one("#comment-input", CommandInput)
+        assert comment_inp._min_height == 4
         await pilot.press("escape")
         await _wait_until(lambda: not isinstance(app.screen, DiffCommentModal), timeout=4.0)
 
