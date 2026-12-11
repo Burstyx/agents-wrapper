@@ -462,6 +462,7 @@ class AgWrapApp(App[None]):
         self.run_worker(self._reload_checklist_from_disk(force=True), exclusive=False)
         self.run_worker(self.refresh_git_state(force=True), exclusive=False)
         self.run_worker(self._init_workspace_files(), exclusive=False)
+        self.run_worker(self._refresh_usage_async(), exclusive=False)
         self._poll_timer = self.set_interval(3.0, self._periodic_git_poll)
 
         if self._initial_adapter is not None and not self._open_launcher:
@@ -1028,12 +1029,21 @@ class AgWrapApp(App[None]):
         txt.append(message, style="#f87171" if error else "dim #71717a")
         streams.first(RichLog).write(txt)
 
+    async def _refresh_usage_async(self) -> None:
+        if self._unmounting:
+            return
+        sess = self.active_session
+        adapter_name = sess.adapter.name if sess else (
+            self._initial_adapter.name if self._initial_adapter else "claude"
+        )
+        await self._usage_tracker.refresh_async(adapter_name)
+        if not self._unmounting:
+            self._update_banner()
+
     async def _periodic_git_poll(self) -> None:
         await self.refresh_git_state(force=False, from_agent=False)
         self._check_screensaver_idle()
-        sess = self.active_session
-        adapter_name = sess.adapter.name if sess else "claude"
-        self.run_worker(self._usage_tracker.refresh_async(adapter_name), exclusive=False)
+        self.run_worker(self._refresh_usage_async(), exclusive=False)
 
     async def refresh_git_state(self, force: bool = False, from_agent: bool = False) -> None:
         if self._unmounting:

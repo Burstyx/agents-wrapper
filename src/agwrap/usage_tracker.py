@@ -80,21 +80,92 @@ class UsageTracker:
     def __init__(self) -> None:
         self._quotas_by_adapter: dict[str, list[QuotaEntry]] = {}
         self._cache_ts: float = 0.0
+        self._oauth_ts: float = 0.0
         self._cached_totals: dict[str, UsageTotals] = {}
         self._refreshing: bool = False
 
     def invalidate_cache(self) -> None:
         self._cache_ts = 0.0
 
+    def _fetch_claude_oauth_quotas(self) -> list[QuotaEntry]:
+        """Fetch real 5h & 7d utilization from Claude Code OAuth credentials if present."""
+        import urllib.request
+
+        override = os.environ.get("CLAUDE_CONFIG_DIR")
+        base = Path(override).expanduser() if override else (Path.home() / ".claude")
+        creds_path = base / ".credentials.json"
+        if not creds_path.is_file():
+            return []
+        try:
+            creds = json.loads(creds_path.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            return []
+        oauth = creds.get("claudeAiOauth") if isinstance(creds, dict) else None
+        if not isinstance(oauth, dict):
+            return []
+        token = str(oauth.get("accessToken") or "").strip()
+        if not token:
+            return []
+        expires_at = oauth.get("expiresAt")
+        if isinstance(expires_at, (int, float)) and expires_at > 0:
+            # expiresAt in Claude credentials is ms epoch
+            exp_s = float(expires_at) / 1000.0 if expires_at > 1e12 else float(expires_at)
+            if exp_s < time.time():
+                return []
+
+        req = urllib.request.Request(
+            "https://api.anthropic.com/api/oauth/usage",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "anthropic-beta": "oauth-2025-04-20",
+                "Accept": "application/json",
+                "User-Agent": "agwrap",
+            },
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=4.0) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        except Exception:
+            return []
+        if not isinstance(data, dict):
+            return []
+
+        entries: list[QuotaEntry] = []
+        for key, label in (("five_hour", "5h"), ("seven_day", "7d")):
+            bucket = data.get(key)
+            if not isinstance(bucket, dict):
+                continue
+            util = bucket.get("utilization")
+            if not isinstance(util, (int, float)):
+                continue
+            used = max(0.0, min(100.0, float(util)))
+            reset_raw = str(bucket.get("resets_at") or "").strip()
+            entries.append(
+                QuotaEntry(
+                    label=label,
+                    remaining_pct=max(0.0, 100.0 - used),
+                    reset_label=reset_raw,
+                )
+            )
+        return entries
+
     async def refresh_async(self, adapter: str) -> None:
-        """Refresh usage totals off the main event loop thread."""
+        """Refresh usage totals and live OAuth quotas off the main event loop thread."""
         if self._refreshing:
             return
         self._refreshing = True
         try:
-            import asyncio
+            from agwrap.async_ops import run_bg
 
-            await asyncio.to_thread(self.get_totals, adapter)
+            key = (adapter or "claude").strip().lower()
+            await run_bg(self.get_totals, key)
+            now = time.monotonic()
+            if key == "claude" and (now - self._oauth_ts >= 60.0):
+                self._oauth_ts = now
+                quotas = await run_bg(self._fetch_claude_oauth_quotas)
+                if quotas:
+                    self._quotas_by_adapter["claude"] = quotas
         finally:
             self._refreshing = False
 
@@ -306,21 +377,19 @@ class UsageTracker:
 
         key = (adapter or "claude").strip().lower()
         short_lbl = "5h" if key == "claude" else "1d"
-        default_short_limit = 10_000_000.0 if key == "claude" else 10_000_000.0
-        default_weekly_limit = 80_000_000.0 if key == "claude" else 50_000_000.0
 
         cfg = load_settings()
         raw_sl = cfg.get("short_token_limit")
         raw_wl = cfg.get("weekly_token_limit")
-        short_limit = (
+        explicit_short_limit = (
             float(raw_sl)
             if isinstance(raw_sl, (int, float)) and not isinstance(raw_sl, bool) and float(raw_sl) > 0
-            else default_short_limit
+            else None
         )
-        weekly_limit = (
+        explicit_weekly_limit = (
             float(raw_wl)
             if isinstance(raw_wl, (int, float)) and not isinstance(raw_wl, bool) and float(raw_wl) > 0
-            else default_weekly_limit
+            else None
         )
 
         out = Text(no_wrap=True)
@@ -335,12 +404,18 @@ class UsageTracker:
                 None,
             )
             if five_h_q is not None and weekly_q is not None:
-                rem_w = weekly_q.remaining_pct
-                out.append(f"{short_lbl} {int(round(five_h_q.remaining_pct))}%", style="#a1a1aa")
+                used_short = max(0.0, min(100.0, 100.0 - five_h_q.remaining_pct))
+                used_w = max(0.0, min(100.0, 100.0 - weekly_q.remaining_pct))
+                short_style = (
+                    "bold #f87171"
+                    if used_short >= 90
+                    else ("bold #fbbf24" if used_short >= 75 else "#a1a1aa")
+                )
+                out.append(f"{short_lbl} {int(round(used_short))}%", style=short_style)
                 out.append(" · ", style="#3f3f46")
                 out.append("7d ", style="#c4b5fd")
-                out.append_text(self._weekly_bar_text(rem_w, invert_severity=False, width=4))
-                out.append(f" {int(round(rem_w))}%", style="#c4b5fd")
+                out.append_text(self._weekly_bar_text(used_w, invert_severity=True, width=4))
+                out.append(f" {int(round(used_w))}%", style="#c4b5fd")
                 return out
 
             active_q = None
@@ -356,27 +431,35 @@ class UsageTracker:
             out.append(" · ", style="#3f3f46")
 
         totals = self.get_totals(key, now=now)
-        short_pct = min(100.0, 100.0 * totals.short_tokens / short_limit)
-        weekly_pct = min(100.0, 100.0 * totals.weekly_tokens / weekly_limit)
+        short_tok_str = _format_compact_tokens(totals.short_tokens) if totals.short_tokens > 0 else "0"
+        weekly_tok_str = _format_compact_tokens(totals.weekly_tokens) if totals.weekly_tokens > 0 else "0"
 
-        if totals.short_tokens > 0:
+        if explicit_short_limit is not None:
+            short_pct = min(100.0, 100.0 * totals.short_tokens / explicit_short_limit)
             short_style = (
                 "bold #f87171"
                 if short_pct >= 90
                 else ("bold #fbbf24" if short_pct >= 75 else "#a1a1aa")
             )
             out.append(
-                f"{short_lbl} {_format_compact_tokens(totals.short_tokens)} ({int(round(short_pct))}%)",
+                f"{short_lbl} {short_tok_str} ({int(round(short_pct))}%)",
                 style=short_style,
             )
         else:
-            out.append(f"{short_lbl} 0%", style="#71717a")
+            out.append(
+                f"{short_lbl} {short_tok_str}",
+                style="#a1a1aa" if totals.short_tokens > 0 else "#71717a",
+            )
 
         out.append(" · ", style="#3f3f46")
         w_style = "#c4b5fd" if totals.weekly_tokens > 0 else "#71717a"
-        out.append("7d ", style=w_style)
-        out.append_text(self._weekly_bar_text(weekly_pct, invert_severity=True, width=4))
-        out.append(f" {int(round(weekly_pct))}%", style=w_style)
+        if explicit_weekly_limit is not None:
+            weekly_pct = min(100.0, 100.0 * totals.weekly_tokens / explicit_weekly_limit)
+            out.append("7d ", style=w_style)
+            out.append_text(self._weekly_bar_text(weekly_pct, invert_severity=True, width=4))
+            out.append(f" {int(round(weekly_pct))}%", style=w_style)
+        else:
+            out.append(f"7d {weekly_tok_str}", style=w_style)
         return out
 
     def format_banner_summary(

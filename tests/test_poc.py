@@ -2928,10 +2928,10 @@ async def test_status_banner_always_shows_5h_weekly_usage_without_context(
         await _wait_until(lambda: app.active_session is not None, timeout=4.0)
         await pilot.pause()
 
-        # Before any turn, 5h and 7d token limits with progress bar are visible, no $ cost, and context gauge is absent
+        # Before any turn, factual 5h and 7d token counts are visible without fake % or $ cost
         initial_banner = _banner_text(banner)
-        assert "5h 0%" in initial_banner
-        assert "7d ▱▱▱▱ 0%" in initial_banner
+        assert "5h 0" in initial_banner
+        assert "7d 0" in initial_banner
         assert "$" not in initial_banner
         assert "ctx " not in initial_banner
 
@@ -2939,8 +2939,8 @@ async def test_status_banner_always_shows_5h_weekly_usage_without_context(
         cmd_input.focus()
         cmd_input.value = "hello"
         await pilot.press("enter")
-        await _wait_until(lambda: "5h 1.5k (0%)" in _banner_text(banner), timeout=4.0)
-        assert "7d " in _banner_text(banner)
+        await _wait_until(lambda: "5h 1.5k" in _banner_text(banner), timeout=4.0)
+        assert "7d 1.5k" in _banner_text(banner)
         assert "$" not in _banner_text(banner)
         assert "ctx " not in _banner_text(banner)
 
@@ -3539,9 +3539,21 @@ async def test_slash_status_and_calibrated_token_limits(
     tracker.record_turn("claude", tokens=1_200_000, cost_usd=0.5)
     tracker.record_turn("claude", tokens=6_800_000, cost_usd=2.0, ts=time.time() - 6 * 3600)
     summary = tracker.render_banner_usage("claude").plain
-    assert "5h 1.2M (12%)" in summary
-    assert "7d" in summary and "10%" in summary
-    assert "100%" not in summary
+    assert "5h 1.2M" in summary
+    assert "7d 8.0M" in summary
+    assert "%" not in summary
+
+    # When real live quotas are available (e.g. OAuth / sidecar), show exact % used + bar
+    tracker.update_quota_snapshot(
+        "claude",
+        data=[
+            {"label": "5h", "remaining_pct": 82.0},
+            {"label": "7d", "remaining_pct": 66.0},
+        ],
+    )
+    live_summary = tracker.render_banner_usage("claude").plain
+    assert "5h 18%" in live_summary
+    assert "7d" in live_summary and "34%" in live_summary
 
     sent_log = tmp_path / "sent.txt"
     fake_script = tmp_path / "fake_status_claude.py"
