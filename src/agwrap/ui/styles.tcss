@@ -378,6 +378,13 @@ LauncherItem, PermissionModeItem, ResumeConversationItem, SessionModalItem, _Que
     padding: 0 1;
 }
 
+#launcher-mode-bar {
+    height: auto;
+    color: #a1a1aa;
+    padding: 0 1;
+    margin-bottom: 0;
+}
+
 #launcher-config-line {
     height: 1;
     color: #a1a1aa;

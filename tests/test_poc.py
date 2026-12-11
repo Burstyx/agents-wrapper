@@ -501,7 +501,9 @@ while True:
         assert "Ctrl+O" in text
         assert app.active_session is not None
         assert app.active_session.context_pct == 25
-        assert "ctx ▰▱▱▱▱ 25%" in _banner_text(banner)
+        banner_txt = _banner_text(banner)
+        assert "ctx " not in banner_txt
+        assert "5h " in banner_txt and "7d " in banner_txt
 
         # Inspect full tool output in ToolOutputsModal via Ctrl+O
         await pilot.press("ctrl+o")
@@ -521,7 +523,7 @@ while True:
         await pilot.press("enter")
         await _wait_until(
             lambda: not isinstance(app.screen, PermissionModeModal)
-            and "Édition auto" in _stream_text(stream)
+            and "Auto-edit" in _stream_text(stream)
             and "acceptEdits" in _stream_text(stream),
             timeout=4.0,
         )
@@ -535,7 +537,7 @@ while True:
         cmd_input.value = ":mode plan"
         await pilot.press("enter")
         await _wait_until(
-            lambda: "Planification" in _stream_text(stream)
+            lambda: "Plan" in _stream_text(stream)
             and app.active_session.permission_mode == "plan",
             timeout=4.0,
         )
@@ -810,7 +812,7 @@ for line in sys.stdin:
         await pilot.press("2")
         await _wait_until(
             lambda: not isinstance(app.screen, PermissionModeModal)
-            and "Édition auto" in _stream_text(stream)
+            and "Auto-edit" in _stream_text(stream)
             and "accept-edits" in _stream_text(stream),
             timeout=4.0,
         )
@@ -934,7 +936,7 @@ for line in sys.stdin:
         # Queue second prompt while agent is busy on turn 1
         cmd_input.value = "second queued task"
         await pilot.press("enter")
-        await _wait_until(lambda: "En file (1)" in _stream_text(stream), timeout=4.0)
+        await _wait_until(lambda: "Queued (1)" in _stream_text(stream), timeout=4.0)
         assert "q:1" in _banner_text(banner)
 
         # Release turn 1 -> queued prompt 2 executes automatically
@@ -1277,26 +1279,26 @@ for line in sys.stdin:
         await pilot.press("enter")
 
         await _wait_until(
-            lambda: "Réflexion en cours" in _stream_text(stream) and turn_status.has_class("visible"),
+            lambda: "Thinking…" in _stream_text(stream) and turn_status.has_class("visible"),
             timeout=4.0,
         )
         (flags / "go_tool").write_text("1", encoding="utf-8")
         await _wait_until(
-            lambda: "Écriture · Write" in _stream_text(stream)
-            and "Écriture · Write" in str(turn_status.render()),
+            lambda: "Write · Write" in _stream_text(stream)
+            and "Writing · Write" in str(turn_status.render()),
             timeout=4.0,
         )
         (flags / "go_cmd").write_text("1", encoding="utf-8")
         await _wait_until(
-            lambda: "Commande · Bash" in str(turn_status.render())
+            lambda: "Running · Bash" in str(turn_status.render())
             and app.active_session.state == AgentState.EXECUTING,
             timeout=4.0,
         )
         (flags / "go_resp").write_text("1", encoding="utf-8")
         await _wait_until(
-            lambda: "Réponse en cours" in _stream_text(stream)
+            lambda: "Responding…" in _stream_text(stream)
             and "Implemented demo.py" in _stream_text(stream)
-            and "Réponse en cours" in str(turn_status.render()),
+            and "Responding…" in str(turn_status.render()),
             timeout=4.0,
         )
         (flags / "go_done").write_text("1", encoding="utf-8")
@@ -1615,7 +1617,7 @@ for _ in sys.stdin:
         await pilot.press("enter")
         await _wait_until(
             lambda: not isinstance(app.screen, ResumeConversationModal)
-            and "Aperçu des derniers échanges" in _stream_text(stream)
+            and "Recent exchange preview" in _stream_text(stream)
             and "Audit JWT verification" in _stream_text(stream),
             timeout=4.0,
         )
@@ -2061,7 +2063,7 @@ for line in sys.stdin:
         # Two-step delete: first press arms confirmation, second deletes disk + index
         await pilot.press("d")
         await pilot.pause()
-        assert "Appuyer encore" in str(app.screen.query_one("#resume-subtitle").render())
+        assert "Press 'd' again" in str(app.screen.query_one("#resume-subtitle").render())
         assert native_jsonl.exists()
 
         await pilot.press("d")
@@ -2125,7 +2127,7 @@ for _ in sys.stdin:
         await _wait_until(lambda: isinstance(app.screen, AgentLauncherModal), timeout=4.0)
         await pilot.press("w")
         await pilot.pause()
-        assert "worktree isolé" in str(app.screen.query_one("#launcher-config-line").render())
+        assert "isolated worktree" in str(app.screen.query_one("#launcher-config-line").render())
         await pilot.press("escape")
         await _wait_until(lambda: not isinstance(app.screen, AgentLauncherModal), timeout=4.0)
 
@@ -2412,7 +2414,9 @@ for _ in sys.stdin:
         assert s1 is not None
         s1._handle_event(ContextUsageEvent(context_tokens=172_000, context_window=200_000))
         await pilot.pause()
-        assert "ctx ▰▰▰▰▱ 86% ⚠" in _banner_text(banner)
+        banner_txt = _banner_text(banner)
+        assert "ctx " not in banner_txt
+        assert "5h " in banner_txt and "7d " in banner_txt
 
         cmd_input.focus()
         cmd_input.value = ":notify off"
@@ -2724,7 +2728,7 @@ async def test_diff_validate_commit_and_push_direct_and_agent(
         bad_repo, "feat: keep local commit", stage_all=True, push=True
     )
     assert not ok_bad
-    assert "Push échoué" in bad_msg
+    assert "Push failed" in bad_msg
     assert _git(bad_repo, "log", "-1", "--pretty=%s").strip() == "feat: keep local commit"
 
     # Live Textual E2E: P in diff (direct + mark_done), P empty (agent), :commit + :push clean
@@ -2797,7 +2801,7 @@ for line in sys.stdin:
         await pilot.press("tab")
         assert "ON" in str(opts_widget.render())
         await pilot.press("ctrl+y")
-        assert "✓ marquer terminée" in str(opts_widget.render())
+        assert "✓ mark done" in str(opts_widget.render())
 
         app.screen.query_one("#ship-message", Input).value = "feat: ship directly from diff"
         await pilot.press("enter")
@@ -2827,8 +2831,8 @@ for line in sys.stdin:
 
         await _wait_until(lambda: prompts_log.exists(), timeout=4.0)
         sent_prompts = json.loads(prompts_log.read_text(encoding="utf-8"))
-        assert "Je valide tes modifications" in sent_prompts[-1]
-        assert "pousse" in sent_prompts[-1].lower()
+        assert "I approve your changes" in sent_prompts[-1]
+        assert "push" in sent_prompts[-1].lower()
 
         # :commit <msg> makes local commit only; :push with clean repo ahead=1 opens clean push modal
         cmd_input.focus()
@@ -2856,4 +2860,188 @@ for line in sys.stdin:
         )
         assert (await get_publish_info(repo)).ahead == 0
 
+
+async def test_command_input_auto_wraps_multiline_without_newlines(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg_dir = tmp_path / "cfg"
+    monkeypatch.setenv("AGWRAP_CONFIG_DIR", str(cfg_dir))
+
+    fake_script = tmp_path / "fake_agent.py"
+    fake_script.write_text(
+        "import json, sys\n"
+        "print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': 'wrap1111'}), flush=True)\n"
+        "for _ in sys.stdin:\n"
+        "    pass\n",
+        encoding="utf-8",
+    )
+
+    app = AgWrapApp(
+        adapter=ADAPTERS["claude"],
+        cmd=[sys.executable, str(fake_script)],
+        cwd=tmp_path,
+        open_launcher=False,
+    )
+
+    async with app.run_test(size=(60, 24)) as pilot:
+        cmd_input = app.query_one("#command-input", CommandInput)
+        cmd_input.focus()
+        await pilot.pause()
+        assert int(cmd_input.styles.height.value) == 1
+
+        # Set a long single-line prompt (no '\n') that wraps across multiple visual lines
+        cmd_input.value = "This is a very long prompt without any manual newline characters that should automatically wrap across multiple lines in the input box."
+        await pilot.pause()
+        assert "\n" not in cmd_input.value
+        assert int(cmd_input.styles.height.value) >= 2
+        assert int(cmd_input.styles.height.value) <= 6
+
+
+async def test_status_banner_always_shows_5h_weekly_usage_without_context(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg_dir = tmp_path / "cfg"
+    monkeypatch.setenv("AGWRAP_CONFIG_DIR", str(cfg_dir))
+
+    fake_script = tmp_path / "fake_claude.py"
+    fake_script.write_text(
+        "import json, sys\n"
+        "print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': 'u1111'}), flush=True)\n"
+        "for raw in sys.stdin:\n"
+        "    if not raw.strip(): continue\n"
+        "    print(json.dumps({'type': 'result', 'subtype': 'success', 'total_cost_usd': 0.25, 'usage': {'input_tokens': 1000, 'output_tokens': 500}}), flush=True)\n",
+        encoding="utf-8",
+    )
+
+    app = AgWrapApp(
+        adapter=ADAPTERS["claude"],
+        cmd=[sys.executable, str(fake_script)],
+        cwd=tmp_path,
+        open_launcher=False,
+    )
+
+    async with app.run_test(size=(130, 34)) as pilot:
+        banner = app.query_one("#status-banner", StatusBanner)
+        await _wait_until(lambda: app.active_session is not None, timeout=4.0)
+        await pilot.pause()
+
+        # Before any turn, 5h and 7d usage are always visible and context gauge is absent
+        initial_banner = _banner_text(banner)
+        assert "5h $0.00" in initial_banner
+        assert "7d $0.00" in initial_banner
+        assert "ctx " not in initial_banner
+
+        cmd_input = app.query_one("#command-input", CommandInput)
+        cmd_input.focus()
+        cmd_input.value = "hello"
+        await pilot.press("enter")
+        await _wait_until(lambda: "5h $0.25" in _banner_text(banner), timeout=4.0)
+        assert "7d $0.25" in _banner_text(banner)
+        assert "ctx " not in _banner_text(banner)
+
+
+async def test_agent_launcher_mode_picker_and_persistence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg_dir = tmp_path / "cfg"
+    monkeypatch.setenv("AGWRAP_CONFIG_DIR", str(cfg_dir))
+
+    app = AgWrapApp(cwd=tmp_path, open_launcher=True)
+    async with app.run_test(size=(130, 38)) as pilot:
+        await _wait_until(lambda: isinstance(app.screen, AgentLauncherModal), timeout=4.0)
+        mode_bar = app.screen.query_one("#launcher-mode-bar", Static)
+        assert "Auto-edit" in str(mode_bar.render())
+
+        # Press '2' to pick acceptEdits directly, then Enter to launch
+        await pilot.press("2")
+        await pilot.pause()
+        assert "acceptEdits" in str(app.screen.query_one("#launcher-config-line").render())
+        await pilot.press("enter")
+        await _wait_until(lambda: not isinstance(app.screen, AgentLauncherModal), timeout=4.0)
+        assert app.active_session is not None
+        assert app.active_session.permission_mode == "acceptEdits"
+        assert load_settings()["default_modes"].get("claude") == "acceptEdits"
+
+        # Re-open launcher: Claude now defaults to saved acceptEdits instead of ask
+        await pilot.press("ctrl+n")
+        await _wait_until(lambda: isinstance(app.screen, AgentLauncherModal), timeout=4.0)
+        assert "acceptEdits" in str(app.screen.query_one("#launcher-config-line").render())
+        await pilot.press("escape")
+        await _wait_until(lambda: not isinstance(app.screen, AgentLauncherModal), timeout=4.0)
+
+
+async def test_ux_turn_boundaries_drafts_copy_and_navigation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg_dir = tmp_path / "cfg"
+    monkeypatch.setenv("AGWRAP_CONFIG_DIR", str(cfg_dir))
+
+    fake_script = tmp_path / "fake_claude.py"
+    fake_script.write_text(
+        "import json, sys\n"
+        "print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': 'ux1111'}), flush=True)\n"
+        "for raw in sys.stdin:\n"
+        "    if not raw.strip(): continue\n"
+        "    reply = 'Here is the code:\\n\\n```python\\nprint(42)\\n```\\n'\n"
+        "    print(json.dumps({'type': 'assistant', 'message': {'id': 'm1', 'role': 'assistant', 'content': [{'type': 'text', 'text': reply}]}}), flush=True)\n"
+        "    print(json.dumps({'type': 'result', 'subtype': 'success', 'total_cost_usd': 0.01, 'usage': {'input_tokens': 100, 'output_tokens': 20}}), flush=True)\n",
+        encoding="utf-8",
+    )
+
+    app = AgWrapApp(
+        adapter=ADAPTERS["claude"],
+        cmd=[sys.executable, str(fake_script)],
+        cwd=tmp_path,
+        open_launcher=False,
+    )
+
+    copied: list[str] = []
+    monkeypatch.setattr(app, "copy_to_clipboard", lambda text: copied.append(text))
+
+    async with app.run_test(size=(120, 34)) as pilot:
+        stream = app.query_one("#agent-stream", AtmosphericRichLog)
+        cmd_input = app.query_one("#command-input", CommandInput)
+        await _wait_until(lambda: app.active_session is not None, timeout=4.0)
+        s1 = app.active_session
+        assert s1 is not None
+
+        # Send prompt and check turn header, code block frame, and turn footer
+        cmd_input.focus()
+        cmd_input.value = "show me python"
+        await pilot.press("enter")
+        await _wait_until(lambda: "╰─ ✓ Done" in _stream_text(stream), timeout=4.0)
+        rendered = _stream_text(stream)
+        assert "╭─ ◈ Claude Code" in rendered
+        assert "┌ python" in rendered
+        assert "print(42)" in rendered
+        assert "╰─ ✓ Done" in rendered
+        assert len(app._turn_line_offsets()) == 1
+
+        # Test :copy and :copy code
+        cmd_input.value = ":copy"
+        await pilot.press("enter")
+        await _wait_until(lambda: len(copied) == 1, timeout=4.0)
+        assert "Here is the code:" in copied[0]
+
+        cmd_input.value = ":copy code"
+        await pilot.press("enter")
+        await _wait_until(lambda: len(copied) == 2, timeout=4.0)
+        assert copied[1] == "print(42)"
+
+        # Test per-session prompt draft preservation
+        cmd_input.value = "draft for session 1"
+        s2 = await app.create_session(
+            adapter=ADAPTERS["agy"],
+            cmd=[sys.executable, str(fake_script)],
+            title="s2",
+        )
+        await pilot.pause()
+        assert cmd_input.value == ""
+        cmd_input.value = "draft for session 2"
+        await app.switch_session(s1.id)
+        await pilot.pause()
+        assert cmd_input.value == "draft for session 1"
+        await app.switch_session(s2.id)
+        await pilot.pause()
+        assert cmd_input.value == "draft for session 2"
 

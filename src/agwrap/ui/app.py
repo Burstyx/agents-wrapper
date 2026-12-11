@@ -67,6 +67,7 @@ from agwrap.ui.widgets import (
     ToolOutputsModal,
     TurnStatusLine,
 )
+from agwrap.usage_tracker import UsageTracker
 
 _AT_TOKEN_RE = re.compile(r"(?:^|\s)@([^\s]*)$")
 
@@ -141,6 +142,10 @@ class AgWrapCommandProvider(Provider):
             ("Agent: Select Execution Mode", "Choose execution/permission mode (Shift+Tab)", app.action_open_mode_picker),
             ("View: Inspect Tool Outputs", "Open full tool outputs modal (Ctrl+O)", app.action_open_tools),
             ("Agent: Show Usage & Quotas", "Display visual quota & context usage card (:usage)", lambda: app.run_worker(app._show_usage_card(), exclusive=False)),
+            ("Session: Copy Last Response", "Copy the last assistant response to clipboard (Ctrl+Y / :copy)", app.action_copy_last),
+            ("Session: Copy Last Code Block", "Copy the last fenced code block from the last response (:copy code)", lambda: app._copy_last(code_only=True)),
+            ("View: Previous Bot Turn", "Jump to previous response turn in stream (Ctrl+Up)", app.action_prev_turn),
+            ("View: Next Bot Turn", "Jump to next response turn in stream (Ctrl+Down)", app.action_next_turn),
             ("View: Toggle Diff Drawer", "Expand or collapse right Diff drawer (Ctrl+D)", app.action_toggle_diff),
             ("View: Toggle Fullscreen Diff", "Expand Diff view to fullscreen", lambda: app._apply_diff_state(open=True, fullscreen=not app._diff_fullscreen)),
             ("View: Toggle Thought Trail", "Expand or collapse the agent thinking block (Ctrl+T)", app.action_toggle_thinking),
@@ -206,15 +211,18 @@ class AgWrapApp(App[None]):
     BINDINGS = [
         Binding("ctrl+s", "open_sessions", "Sessions", priority=True),
         Binding("ctrl+n", "new_session", "New", priority=True),
-        Binding("ctrl+r", "open_resume", "Resume", priority=True),
+        Binding("ctrl+r", "open_resume", "Resume", show=False, priority=True),
         Binding("shift+tab", "open_mode_picker", "Mode", priority=True),
-        Binding("ctrl+o", "open_tools", "Tools", priority=True),
+        Binding("ctrl+o", "open_tools", "Tools", show=False, priority=True),
         Binding("ctrl+d", "toggle_diff", "Diff", priority=True),
-        Binding("ctrl+t", "toggle_thinking", "Thought", priority=True),
-        Binding("ctrl+x", "interrupt_agent", "Stop", priority=True),
+        Binding("ctrl+y", "copy_last", "Copy"),
+        Binding("ctrl+t", "toggle_thinking", "Thought", show=False, priority=True),
+        Binding("ctrl+x", "interrupt_agent", "Stop", show=False, priority=True),
+        Binding("ctrl+up", "prev_turn", "Prev Turn", show=False),
+        Binding("ctrl+down", "next_turn", "Next Turn", show=False),
         Binding("f5", "refresh_diffs", "Refresh", show=False, priority=True),
         Binding("ctrl+l", "clear_stream", "Clear", show=False, priority=True),
-        Binding("f2", "cycle_focus", "Focus", priority=True),
+        Binding("f2", "cycle_focus", "Focus", show=False, priority=True),
         Binding("ctrl+q", "quit", "Quit", priority=True),
         Binding("escape", "handle_escape", "Esc", show=False),
         Binding("alt+0", "jump_attention", "Alert", show=False, priority=True),
@@ -286,6 +294,10 @@ class AgWrapApp(App[None]):
         self._active_session_id: str | None = None
         self._session_counter: int = 0
         self._null_transport = _NullTransport()
+        self._usage_tracker = UsageTracker()
+        self._session_drafts: dict[str, str] = {}
+        self._preview_last_at: float = 0.0
+        self._preview_timer: Timer | None = None
 
         self._repo_state = RepoState(
             is_git_repo=False,
@@ -537,7 +549,7 @@ class AgWrapApp(App[None]):
         await self.switch_session(sid)
 
         if worktree_branch:
-            session.append_note(f"Worktree isolé : {worktree_branch} ({session_cwd})")
+            session.append_note(f"Isolated worktree: {worktree_branch} ({session_cwd})")
         elif wt_err_note:
             session.append_note(wt_err_note, error=True)
 
@@ -554,8 +566,17 @@ class AgWrapApp(App[None]):
         prev_sess = self.active_session
         prev_cwd = prev_sess.cwd if prev_sess is not None else self.cwd
 
+        inp = self.query_one("#command-input", CommandInput)
+        if prev_sess is not None and prev_sess.id != session_id:
+            self._session_drafts[prev_sess.id] = inp.value
+
         self._active_session_id = session_id
         target.unread = False
+
+        if prev_sess is None or prev_sess.id != session_id:
+            restored = self._session_drafts.get(session_id, "")
+            if inp.value != restored:
+                inp.value = restored
 
         stream = self.query_one("#agent-stream", AtmosphericRichLog)
         stream.clear()
@@ -579,7 +600,6 @@ class AgWrapApp(App[None]):
             await self.refresh_git_state(force=True)
             self._workspace_files = await list_workspace_files(self._active_cwd())
 
-        inp = self.query_one("#command-input", CommandInput)
         self._update_suggestions(inp.value)
 
         if target.pending_question is not None and not isinstance(
@@ -622,7 +642,40 @@ class AgWrapApp(App[None]):
         if not previews:
             return
         preview = previews.first(Static)
-        if session is not None and session.delta_buf:
+        if session is None or not session.delta_buf:
+            if self._preview_timer is not None:
+                self._preview_timer.stop()
+                self._preview_timer = None
+            preview.update("")
+            preview.remove_class("visible")
+            return
+
+        now = time.monotonic()
+        elapsed = now - self._preview_last_at
+        if elapsed >= 0.06:
+            self._preview_last_at = now
+            if self._preview_timer is not None:
+                self._preview_timer.stop()
+                self._preview_timer = None
+            tail = "\n".join(session.delta_buf.splitlines()[-6:])
+            preview.update(tail)
+            preview.add_class("visible")
+        elif self._preview_timer is None:
+            delay = max(0.01, 0.06 - elapsed)
+            self._preview_timer = self.set_timer(
+                delay, lambda s=session: self._flush_debounced_preview(s)
+            )
+
+    def _flush_debounced_preview(self, session: AgentSession) -> None:
+        self._preview_timer = None
+        if self._unmounting or session.id != self._active_session_id:
+            return
+        self._preview_last_at = time.monotonic()
+        previews = self.query("#live-stream-preview")
+        if not previews:
+            return
+        preview = previews.first(Static)
+        if session.delta_buf:
             tail = "\n".join(session.delta_buf.splitlines()[-6:])
             preview.update(tail)
             preview.add_class("visible")
@@ -656,28 +709,63 @@ class AgWrapApp(App[None]):
             if session.id == self._active_session_id:
                 self.call_later(self.refresh_git_state, True, True)
 
+        if kind == "turn_done":
+            self._usage_tracker.record_turn(
+                session.adapter.name,
+                tokens=session.last_turn_tokens,
+                cost_usd=session.last_turn_cost_usd,
+                model=session.model,
+                session_id=session.transport.session_id,
+            )
+            self._update_banner()
+        elif kind == "usage_report":
+            self._usage_tracker.update_quota_snapshot(
+                session.adapter.name,
+                data=session.last_usage_data,
+                raw_text=session.last_usage_raw,
+            )
+            self._update_banner()
+
         if session.id != self._active_session_id:
             if kind == "turn_done":
                 send_terminal_notification(
-                    "agwrap · Tour terminé",
-                    f"{session.title} a terminé",
+                    "agwrap · Turn complete",
+                    f"{session.title} finished",
                     enabled=self._notifications_enabled,
+                )
+                self.notify(
+                    "Turn complete · Alt+0 to switch",
+                    title=session.title,
+                    severity="information",
+                    timeout=3.5,
                 )
             elif kind == "permission":
                 send_terminal_notification(
-                    "agwrap · Approbation requise",
+                    "agwrap · Approval required",
                     f"{session.title} ({session.state_detail})",
                     enabled=self._notifications_enabled,
                 )
+                self.notify(
+                    f"Approval required ({session.state_detail}) · Alt+0",
+                    title=session.title,
+                    severity="warning",
+                    timeout=5.0,
+                )
             elif kind == "question":
                 send_terminal_notification(
-                    "agwrap · Question de l'agent",
-                    f"{session.title} attend votre réponse",
+                    "agwrap · Agent question",
+                    f"{session.title} is waiting for your answer",
                     enabled=self._notifications_enabled,
+                )
+                self.notify(
+                    "Waiting for your answer · Alt+0",
+                    title=session.title,
+                    severity="warning",
+                    timeout=5.0,
                 )
             elif kind == "exit":
                 send_terminal_notification(
-                    "agwrap · Session terminée",
+                    "agwrap · Session ended",
                     f"{session.title} ({session.state_detail})",
                     enabled=self._notifications_enabled,
                 )
@@ -690,8 +778,8 @@ class AgWrapApp(App[None]):
         if kind == "turn_done":
             if session.last_turn_duration_s >= 5.0:
                 send_terminal_notification(
-                    "agwrap · Tour terminé",
-                    f"{session.title} a terminé ({session.last_turn_duration_s:.1f}s)",
+                    "agwrap · Turn complete",
+                    f"{session.title} finished ({session.last_turn_duration_s:.1f}s)",
                     enabled=self._notifications_enabled,
                 )
             return
@@ -721,7 +809,7 @@ class AgWrapApp(App[None]):
             self._update_banner()
         elif kind == "permission":
             send_terminal_notification(
-                "agwrap · Approbation requise",
+                "agwrap · Approval required",
                 f"{session.title} ({session.state_detail})",
                 enabled=self._notifications_enabled,
             )
@@ -736,8 +824,8 @@ class AgWrapApp(App[None]):
             self._prompt_session_permission(session)
         elif kind == "question":
             send_terminal_notification(
-                "agwrap · Question de l'agent",
-                f"{session.title} attend votre réponse",
+                "agwrap · Agent question",
+                f"{session.title} is waiting for your answer",
                 enabled=self._notifications_enabled,
             )
             streams = self.query("#agent-stream")
@@ -752,7 +840,7 @@ class AgWrapApp(App[None]):
         elif kind == "exit":
             if "exit 0" not in session.state_detail:
                 send_terminal_notification(
-                    "agwrap · Session terminée",
+                    "agwrap · Session ended",
                     f"{session.title} ({session.state_detail})",
                     enabled=self._notifications_enabled,
                 )
@@ -808,6 +896,9 @@ class AgWrapApp(App[None]):
         banner = banners.first(StatusBanner)
         layout_label = "diff full" if self._diff_fullscreen else ("diff" if self._diff_open else "")
         if sess is None:
+            usage_summary = self._usage_tracker.format_banner_summary(
+                self._initial_adapter.name if self._initial_adapter else "claude"
+            )
             banner.update_status(
                 session_title="",
                 adapter_display="no agent",
@@ -815,6 +906,7 @@ class AgWrapApp(App[None]):
                 pid=None,
                 repo=self._repo_state,
                 transport_label="none",
+                usage_summary=usage_summary,
                 layout_label=layout_label,
                 sessions=self.sessions,
                 active_session_id=self._active_session_id,
@@ -822,6 +914,10 @@ class AgWrapApp(App[None]):
             )
             return
 
+        usage_summary = self._usage_tracker.format_banner_summary(
+            sess.adapter.name,
+            model=sess.model,
+        )
         banner.update_status(
             session_title=sess.title,
             adapter_display=sess.adapter.display_name,
@@ -834,6 +930,7 @@ class AgWrapApp(App[None]):
             context_pct=sess.context_pct,
             queue_len=len(sess.prompt_queue),
             stats_label=sess.stats_label,
+            usage_summary=usage_summary,
             layout_label=layout_label,
             sessions=self.sessions,
             active_session_id=self._active_session_id,
@@ -862,6 +959,9 @@ class AgWrapApp(App[None]):
     async def _periodic_git_poll(self) -> None:
         await self.refresh_git_state(force=False, from_agent=False)
         self._check_screensaver_idle()
+        sess = self.active_session
+        adapter_name = sess.adapter.name if sess else "claude"
+        self.run_worker(self._usage_tracker.refresh_async(adapter_name), exclusive=False)
 
     async def refresh_git_state(self, force: bool = False, from_agent: bool = False) -> None:
         if self._unmounting:
@@ -1226,6 +1326,8 @@ class AgWrapApp(App[None]):
         raw = event.value.strip()
         inp = self.query_one("#command-input", CommandInput)
         inp.value = ""
+        if self._active_session_id:
+            self._session_drafts.pop(self._active_session_id, None)
         self._update_suggestions("")
 
         if not raw:
@@ -1300,9 +1402,11 @@ class AgWrapApp(App[None]):
             elif self.active_session is not None:
                 self.active_session.rename(arg)
                 self._update_banner()
-                self._write_wrapper_note(f"Session renommée en «{self.active_session.title}».")
+                self._write_wrapper_note(f"Session renamed to '{self.active_session.title}'.")
         elif cmd == ":done":
             self.action_toggle_session_done()
+        elif cmd == ":copy":
+            self._copy_last(code_only=(arg.lower() in ("code", "block")))
         elif cmd == ":worktree":
             await self._handle_worktree_cmd(arg)
         elif cmd == ":notify":
@@ -1699,7 +1803,7 @@ class AgWrapApp(App[None]):
                     self._screensaver_enabled = False
                     save_settings({"screensaver_enabled": False})
                     self._write_wrapper_note(
-                        "Écran de veille ASCII désactivé (:screensaver on pour réactiver)."
+                        "ASCII screensaver disabled (:screensaver on to re-enable)."
                     )
             if not self._unmounting and self.active_session is not None:
                 self.query_one("#command-input", CommandInput).focus()
@@ -1712,11 +1816,11 @@ class AgWrapApp(App[None]):
         self._touch_activity()
         if self._screensaver_enabled:
             self._write_wrapper_note(
-                f"Écran de veille ASCII activé ({self._screensaver_timeout}s · scène {self._screensaver_scene})."
+                f"ASCII screensaver enabled ({self._screensaver_timeout}s · scene {self._screensaver_scene})."
             )
         else:
             self._write_wrapper_note(
-                "Écran de veille ASCII désactivé (:screensaver on pour réactiver)."
+                "ASCII screensaver disabled (:screensaver on to re-enable)."
             )
 
     def _handle_screensaver_cmd(self, arg: str) -> None:
@@ -1729,7 +1833,7 @@ class AgWrapApp(App[None]):
             save_settings({"screensaver_enabled": False})
             self._touch_activity()
             self._write_wrapper_note(
-                "Écran de veille ASCII désactivé (:screensaver on pour réactiver)."
+                "ASCII screensaver disabled (:screensaver on to re-enable)."
             )
             return
         if low in ("on", "enable"):
@@ -1737,16 +1841,16 @@ class AgWrapApp(App[None]):
             save_settings({"screensaver_enabled": True})
             self._touch_activity()
             self._write_wrapper_note(
-                f"Écran de veille ASCII activé ({self._screensaver_timeout}s · scène {self._screensaver_scene})."
+                f"ASCII screensaver enabled ({self._screensaver_timeout}s · scene {self._screensaver_scene})."
             )
             return
         if low == "toggle":
             self.action_toggle_screensaver()
             return
         if low == "status":
-            etat = "activé" if self._screensaver_enabled else "désactivé"
+            state_lbl = "enabled" if self._screensaver_enabled else "disabled"
             self._write_wrapper_note(
-                f"Écran de veille {etat} · délai {self._screensaver_timeout}s · scène {SCENE_LABELS.get(self._screensaver_scene, self._screensaver_scene)}"
+                f"Screensaver {state_lbl} · timeout {self._screensaver_timeout}s · scene {SCENE_LABELS.get(self._screensaver_scene, self._screensaver_scene)}"
             )
             return
         if low in SCREENSAVER_SCENES:
@@ -1754,7 +1858,7 @@ class AgWrapApp(App[None]):
             save_settings({"screensaver_scene": low})
             self._touch_activity()
             self._write_wrapper_note(
-                f"Scène écran de veille → {SCENE_LABELS.get(low, low)} ({low})."
+                f"Screensaver scene → {SCENE_LABELS.get(low, low)} ({low})."
             )
             return
         if low.isdigit():
@@ -1762,11 +1866,11 @@ class AgWrapApp(App[None]):
             self._screensaver_timeout = secs
             save_settings({"screensaver_timeout": secs})
             self._touch_activity()
-            self._write_wrapper_note(f"Délai écran de veille réglé sur {secs}s.")
+            self._write_wrapper_note(f"Screensaver timeout set to {secs}s.")
             return
         scenes_txt = "|".join(SCREENSAVER_SCENES)
         self._write_wrapper_note(
-            f"Usage :screensaver [on|off|toggle|status|<secondes>|{scenes_txt}]",
+            f"Usage: :screensaver [on|off|toggle|status|<seconds>|{scenes_txt}]",
             error=True,
         )
 
@@ -1816,8 +1920,8 @@ class AgWrapApp(App[None]):
         new_done = not sess.done
         sess.set_done(new_done)
         self._update_banner()
-        label = "marquée comme terminée ✓" if new_done else "réouverte (en cours)"
-        self._write_wrapper_note(f"Session «{sess.title}» {label}.")
+        label = "marked as done ✓" if new_done else "reopened (active)"
+        self._write_wrapper_note(f"Session '{sess.title}' {label}.")
 
     async def action_jump_attention(self) -> None:
         bg = [s for s in self.sessions if s.id != self._active_session_id]
@@ -1825,31 +1929,31 @@ class AgWrapApp(App[None]):
         if target is None:
             target = next((s for s in bg if s.unread), None)
         if target is None:
-            self._write_wrapper_note("Aucune session en arrière-plan ne demande d'attention.")
+            self._write_wrapper_note("No background session needs attention.")
             return
         await self._switch_and_focus(target.id)
 
     def action_toggle_notifications(self) -> None:
         self._notifications_enabled = not self._notifications_enabled
         save_settings({"notifications_enabled": self._notifications_enabled})
-        etat = "activées" if self._notifications_enabled else "désactivées"
-        self._write_wrapper_note(f"Notifications terminales (OSC) {etat}.")
+        state_lbl = "enabled" if self._notifications_enabled else "disabled"
+        self._write_wrapper_note(f"Terminal notifications (OSC) {state_lbl}.")
 
     def _handle_notify_cmd(self, arg: str) -> None:
         low = arg.strip().lower()
         if not low or low == "status":
-            etat = "activées" if self._notifications_enabled else "désactivées"
-            self._write_wrapper_note(f"Notifications terminales (OSC 9/777) {etat}.")
+            state_lbl = "enabled" if self._notifications_enabled else "disabled"
+            self._write_wrapper_note(f"Terminal notifications (OSC 9/777) {state_lbl}.")
             return
         if low in ("on", "enable", "1"):
             self._notifications_enabled = True
             save_settings({"notifications_enabled": True})
-            self._write_wrapper_note("Notifications terminales (OSC) activées.")
+            self._write_wrapper_note("Terminal notifications (OSC) enabled.")
             return
         if low in ("off", "disable", "0"):
             self._notifications_enabled = False
             save_settings({"notifications_enabled": False})
-            self._write_wrapper_note("Notifications terminales (OSC) désactivées.")
+            self._write_wrapper_note("Terminal notifications (OSC) disabled.")
             return
         if low == "toggle":
             self.action_toggle_notifications()
@@ -1857,14 +1961,14 @@ class AgWrapApp(App[None]):
         if low == "test":
             sent = send_terminal_notification(
                 "agwrap · Test",
-                "Notification terminale active",
+                "Terminal notification active",
                 enabled=self._notifications_enabled,
             )
             self._write_wrapper_note(
-                "Notification test envoyée." if sent else "Aucun TTY actif pour afficher la notif."
+                "Test notification sent." if sent else "No active TTY to display notification."
             )
             return
-        self._write_wrapper_note("Usage :notify [on|off|toggle|status|test]", error=True)
+        self._write_wrapper_note("Usage: :notify [on|off|toggle|status|test]", error=True)
 
     async def _handle_worktree_cmd(self, arg: str) -> None:
         parts = arg.strip().split()
@@ -1875,9 +1979,9 @@ class AgWrapApp(App[None]):
         if sub == "list":
             wts = await list_repo_worktrees(self.cwd)
             if not wts:
-                self._write_wrapper_note("Aucun worktree Git détecté.")
+                self._write_wrapper_note("No Git worktrees detected.")
                 return
-            self._write_wrapper_note(f"{len(wts)} worktree(s) Git :")
+            self._write_wrapper_note(f"{len(wts)} Git worktree(s):")
             for wt in wts:
                 branch = wt.get("branch", "detached")
                 path = wt.get("path", "")
@@ -1887,22 +1991,22 @@ class AgWrapApp(App[None]):
         if sub == "status":
             if sess is not None and sess.worktree_branch and sess.worktree_path:
                 self._write_wrapper_note(
-                    f"Session dans le worktree {sess.worktree_branch} ({sess.worktree_path})"
+                    f"Session in worktree {sess.worktree_branch} ({sess.worktree_path})"
                 )
             else:
-                self._write_wrapper_note(f"Session sur le dépôt principal ({self._active_cwd()}).")
+                self._write_wrapper_note(f"Session on main repository ({self._active_cwd()}).")
             return
 
         if sub == "merge":
             if sess is None or not sess.worktree_branch or not sess.worktree_root or not sess.worktree_path:
                 self._write_wrapper_note(
-                    "La session active n'utilise pas de worktree isolé.", error=True
+                    "Active session does not use an isolated worktree.", error=True
                 )
                 return
             wt_state = await get_repo_state(sess.worktree_path)
             if wt_state.files:
                 self._write_wrapper_note(
-                    "Le worktree a des modifications non commitées : commitez d'abord dans ce worktree avant :worktree merge.",
+                    "Worktree has uncommitted changes: commit in this worktree before :worktree merge.",
                     error=True,
                 )
                 return
@@ -1915,7 +2019,7 @@ class AgWrapApp(App[None]):
         if sub == "remove":
             if sess is None or not sess.worktree_path or not sess.worktree_root:
                 self._write_wrapper_note(
-                    "La session active n'utilise pas de worktree isolé.", error=True
+                    "Active session does not use an isolated worktree.", error=True
                 )
                 return
             root_dir = sess.worktree_root
@@ -1925,7 +2029,7 @@ class AgWrapApp(App[None]):
                 wt_state = await get_repo_state(wt_dir)
                 if wt_state.files:
                     self._write_wrapper_note(
-                        "Worktree non propre : commitez ou utilisez `:worktree remove --force`.",
+                        "Worktree not clean: commit or use `:worktree remove --force`.",
                         error=True,
                     )
                     return
@@ -1940,7 +2044,7 @@ class AgWrapApp(App[None]):
                 await self.refresh_git_state(force=True)
             return
 
-        self._write_wrapper_note("Usage :worktree [status|list|merge|remove [--force]]", error=True)
+        self._write_wrapper_note("Usage: :worktree [status|list|merge|remove [--force]]", error=True)
 
     async def _close_session_by_id(self, session_id: str) -> None:
         target = next((s for s in self.sessions if s.id == session_id), None)
@@ -1962,11 +2066,12 @@ class AgWrapApp(App[None]):
                     wt_note = rm_msg
             else:
                 wt_note = (
-                    f"Worktree conservé (modifs non commitées) : "
+                    f"Worktree kept (uncommitted changes): "
                     f"{target.worktree_path} ({target.worktree_branch})"
                 )
 
         self.sessions = [s for s in self.sessions if s.id != session_id]
+        self._session_drafts.pop(session_id, None)
         if self._active_session_id == session_id:
             self._active_session_id = None
 
@@ -2016,7 +2121,7 @@ class AgWrapApp(App[None]):
     async def action_stage_hunk(self) -> None:
         cur = self._active_hunk()
         if cur is None:
-            self._write_wrapper_note("Aucun hunk actif à stage/unstage.", error=True)
+            self._write_wrapper_note("No active hunk to stage/unstage.", error=True)
             return
         change, _idx, hunk = cur
         ok, msg = await stage_hunk(self._active_cwd(), change, hunk)
@@ -2026,12 +2131,12 @@ class AgWrapApp(App[None]):
     async def action_revert_hunk(self) -> None:
         cur = self._active_hunk()
         if cur is None:
-            self._write_wrapper_note("Aucun hunk actif à annuler.", error=True)
+            self._write_wrapper_note("No active hunk to revert.", error=True)
             return
         change, _idx, hunk = cur
         if change.untracked:
             self._write_wrapper_note(
-                "Fichier non suivi : utilisez 'x' pour supprimer le fichier complet.",
+                "Untracked file: use 'x' to delete the entire file.",
                 error=True,
             )
             return
@@ -2053,7 +2158,7 @@ class AgWrapApp(App[None]):
     def action_comment_hunk(self) -> None:
         cur = self._active_hunk()
         if cur is None:
-            self._write_wrapper_note("Aucun hunk sélectionné à commenter.", error=True)
+            self._write_wrapper_note("No hunk selected to comment on.", error=True)
             return
         change, hunk_idx, hunk = cur
         active_cwd_str = str(self._active_cwd())
@@ -2078,7 +2183,7 @@ class AgWrapApp(App[None]):
                 self.run_worker(self._send_diff_review_comments(), exclusive=False)
             else:
                 self._write_wrapper_note(
-                    f"Commentaire ajouté sur {change.path} ({hunk.header}) · C pour envoyer."
+                    f"Comment added on {change.path} ({hunk.header}) · C to send."
                 )
 
         self.push_screen(
@@ -2094,22 +2199,22 @@ class AgWrapApp(App[None]):
         pending = [c for c in self._diff_comments if c["cwd"] == active_cwd_str]
         if not pending:
             self._write_wrapper_note(
-                "Aucun commentaire de review en attente (appuyez sur 'c' sur un hunk).",
+                "No pending review comments (press 'c' on a hunk).",
                 error=True,
             )
             return
         sess = self.active_session
         if sess is None:
-            self._write_wrapper_note("Aucune session active pour envoyer la review.", error=True)
+            self._write_wrapper_note("No active session to send review.", error=True)
             return
 
-        lines = ["Merci de corriger ces points issus de ma review du diff :"]
+        lines = ["Please fix these points from my diff review:"]
         for i, item in enumerate(pending, start=1):
             lines.append(f"\n### {i}. {item['path']} ({item['hunk_header']})")
             snippet = str(item.get("snippet") or "").strip()
             if snippet:
                 lines.append("```diff\n" + snippet + "\n```")
-            lines.append(f"Commentaire : {item['comment']}")
+            lines.append(f"Comment: {item['comment']}")
         prompt = "\n".join(lines)
 
         self._diff_comments = [c for c in self._diff_comments if c["cwd"] != active_cwd_str]
@@ -2127,13 +2232,13 @@ class AgWrapApp(App[None]):
         self._repo_state = state
 
         if not info.is_git_repo:
-            self._write_wrapper_note("Pas dans un dépôt Git.", error=True)
+            self._write_wrapper_note("Not in a Git repository.", error=True)
             return
         if not state.files and info.upstream is not None and info.ahead == 0:
-            self._write_wrapper_note(f"✓ Arbre propre et déjà à jour avec {info.upstream}.")
+            self._write_wrapper_note(f"✓ Working tree clean and already up-to-date with {info.upstream}.")
             return
         if not state.files and info.unborn:
-            self._write_wrapper_note("Aucun fichier modifié ni commit à pusher.")
+            self._write_wrapper_note("No modified files or commits to push.")
             return
 
         is_wt = bool(self.active_session and self.active_session.worktree_path)
@@ -2195,11 +2300,11 @@ class AgWrapApp(App[None]):
     ) -> None:
         active_cwd = self._active_cwd()
         if message.strip() and push:
-            self._write_wrapper_note("Commit & push en cours…")
+            self._write_wrapper_note("Committing & pushing…")
         elif message.strip():
-            self._write_wrapper_note("Commit en cours…")
+            self._write_wrapper_note("Committing…")
         elif push:
-            self._write_wrapper_note("Push en cours…")
+            self._write_wrapper_note("Pushing…")
 
         ok, msg = await commit_and_push(
             active_cwd,
@@ -2227,20 +2332,20 @@ class AgWrapApp(App[None]):
         target = info.upstream or (f"{info.remote}/{info.branch}" if info.remote else info.branch)
         if not state.files:
             lines = [
-                "Je valide le travail actuel : l'arbre de travail est propre.",
-                f"Merci de pusher les commits locaux sur la branche `{info.branch}` vers `{target}`.",
+                "I approve the current work: the working tree is clean.",
+                f"Please push local commits on branch `{info.branch}` to `{target}`.",
             ]
             if not info.upstream and info.remote:
-                lines.append(f"Utilise `git push -u {info.remote} {info.branch}` car l'upstream n'est pas encore configuré.")
+                lines.append(f"Use `git push -u {info.remote} {info.branch}` since upstream is not configured yet.")
         else:
             scope_note = (
-                "Stage les fichiers pertinents modifiés/ajoutés puis crée un commit clair (Conventional Commits)."
+                "Stage the relevant modified/added files and create a clear commit (Conventional Commits)."
                 if stage_all
-                else "Commite uniquement les changements déjà stagés (`git diff --cached`) avec un message clair (Conventional Commits)."
+                else "Commit only the already staged changes (`git diff --cached`) with a clear message (Conventional Commits)."
             )
             push_note = (
                 (
-                    f"Ensuite, pousse la branche `{info.branch}` vers `{target}`"
+                    f"Then push branch `{info.branch}` to `{target}`"
                     + (
                         f" (`git push -u {info.remote} {info.branch}`)."
                         if (not info.upstream and info.remote)
@@ -2248,22 +2353,22 @@ class AgWrapApp(App[None]):
                     )
                 )
                 if push
-                else "Ne pousse pas encore sur le remote (commit local uniquement)."
+                else "Do not push to remote yet (local commit only)."
             )
             lines = [
-                "Je valide tes modifications dans le diff.",
-                f"Branche : `{info.branch}` · Cible : `{target}`",
+                "I approve your changes in the diff.",
+                f"Branch: `{info.branch}` · Target: `{target}`",
                 scope_note,
                 push_note,
                 "",
-                "Fichiers concernés :",
+                "Files:",
             ]
             for fc in state.files[:15]:
                 lines.append(f"- {fc.status} {fc.path} (+{fc.additions} -{fc.deletions})")
             if len(state.files) > 15:
-                lines.append(f"- … (+{len(state.files) - 15} autres)")
+                lines.append(f"- … (+{len(state.files) - 15} more)")
         if extra_instruction.strip():
-            lines.append(f"\nConsigne supplémentaire : {extra_instruction.strip()}")
+            lines.append(f"\nAdditional instruction: {extra_instruction.strip()}")
         return "\n".join(lines)
 
     async def _execute_agent_ship(
@@ -2388,6 +2493,57 @@ class AgWrapApp(App[None]):
             nxt = order[0]
         nxt.focus()
 
+    def action_copy_last(self) -> None:
+        self._copy_last(code_only=False)
+
+    def _copy_last(self, *, code_only: bool = False) -> None:
+        sess = self.active_session
+        if sess is None or not sess.last_assistant_text.strip():
+            self._write_wrapper_note("No assistant response to copy yet.", error=True)
+            return
+        payload = sess.last_assistant_text.strip()
+        label = "last response"
+        if code_only:
+            blocks = re.findall(r"```[^\n]*\n(.*?)```", payload, flags=re.DOTALL)
+            if not blocks:
+                self._write_wrapper_note("No code block found in the last response.", error=True)
+                return
+            payload = blocks[-1].strip()
+            label = "last code block"
+        self.copy_to_clipboard(payload)
+        self._write_wrapper_note(f"✓ Copied {label} ({len(payload)} chars).")
+
+    def _turn_line_offsets(self) -> list[int]:
+        stream = self.query_one("#agent-stream", RichLog)
+        offsets: list[int] = []
+        for idx, strip in enumerate(stream.lines):
+            txt = strip.text if hasattr(strip, "text") else ""
+            if "╭─ ◈" in txt:
+                offsets.append(idx)
+        return offsets
+
+    def action_prev_turn(self) -> None:
+        offsets = self._turn_line_offsets()
+        if not offsets:
+            return
+        stream = self.query_one("#agent-stream", RichLog)
+        cur_y = int(stream.scroll_offset.y)
+        prev_targets = [y for y in offsets if y < cur_y - 1]
+        target_y = prev_targets[-1] if prev_targets else offsets[0]
+        stream.scroll_to(y=target_y, animate=False)
+
+    def action_next_turn(self) -> None:
+        offsets = self._turn_line_offsets()
+        if not offsets:
+            return
+        stream = self.query_one("#agent-stream", RichLog)
+        cur_y = int(stream.scroll_offset.y)
+        next_targets = [y for y in offsets if y > cur_y + 1]
+        if next_targets:
+            stream.scroll_to(y=next_targets[0], animate=False)
+        else:
+            stream.scroll_end(animate=False)
+
     async def action_quit(self) -> None:
         self._unmounting = True
         if self._poll_timer is not None:
@@ -2396,6 +2552,9 @@ class AgWrapApp(App[None]):
         if self._banner_timer is not None:
             self._banner_timer.stop()
             self._banner_timer = None
+        if self._preview_timer is not None:
+            self._preview_timer.stop()
+            self._preview_timer = None
         if self.sessions:
             await asyncio.gather(*(s.stop() for s in self.sessions), return_exceptions=True)
         self.exit()

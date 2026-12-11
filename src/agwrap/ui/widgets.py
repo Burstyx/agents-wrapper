@@ -29,7 +29,12 @@ from agwrap.adapters import (
     get_permission_mode_info,
 )
 from agwrap.events import AskUserQuestionEvent, PermissionRequestEvent
-from agwrap.files import append_prompt_history, load_prompt_history
+from agwrap.files import (
+    append_prompt_history,
+    load_prompt_history,
+    load_settings,
+    save_settings,
+)
 from agwrap.git_diff import FileChange, GitPublishInfo, RepoState, render_diff_with_hunks
 from agwrap.history import (
     SavedConversation,
@@ -138,6 +143,7 @@ class StatusBanner(Static):
         context_pct: int | None = None,
         queue_len: int = 0,
         stats_label: str | None = None,
+        usage_summary: str | None = None,
         layout_label: str = "",
         sessions: list[AgentSession] | None = None,
         active_session_id: str | None = None,
@@ -148,7 +154,7 @@ class StatusBanner(Static):
         context_tokens: int | None = None,
         context_window: int | None = None,
     ) -> None:
-        del pid, transport_label
+        del pid, transport_label, context_pct, context_tokens, context_window
         grid = Table.grid(expand=True)
         grid.add_column(justify="left", ratio=1)
         grid.add_column(justify="right", ratio=1)
@@ -217,11 +223,8 @@ class StatusBanner(Static):
             right.append(f"q:{queue_len}", style="bold #c4b5fd")
             right.append(" · ", style="#3f3f46")
 
-        if context_pct is not None:
-            gauge_txt, gauge_style = _format_context_gauge(
-                context_pct, context_tokens, context_window
-            )
-            right.append(gauge_txt, style=gauge_style)
+        if usage_summary:
+            right.append(usage_summary, style="#c4b5fd")
             right.append(" · ", style="#3f3f46")
 
         if stats_label:
@@ -275,7 +278,7 @@ class SessionModalItem(ListItem):
         if session.model:
             txt.append(f"/{session.model}", style="#52525b")
         if session.done:
-            txt.append("  ✓ terminée", style="bold #4ade80")
+            txt.append("  ✓ done", style="bold #4ade80")
         if session.worktree_branch:
             txt.append(f"  ⎇ {session.worktree_branch}", style="#c4b5fd")
         if session.unread and not is_active:
@@ -371,18 +374,18 @@ class SessionsModal(ModalScreen[tuple[str, str | None] | None]):
             yield ListView(id="sessions-modal-list")
             yield Input(
                 id="sessions-rename",
-                placeholder="Nouveau nom de session (Entrée valider · Échap annuler)…",
+                placeholder="New session name (Enter save · Esc cancel)…",
                 compact=True,
             )
             yield Static(
-                "↑↓/jk · Entrée ouvrir · r renommer · m terminée · n nouvelle · x fermer · 1-9 · Échap",
+                "↑↓/jk · Enter open · r rename · m done · n new · x close · 1-9 · Esc",
                 classes="modal-hints",
                 markup=False,
             )
 
     def _subtitle_text(self) -> str:
         done_count = sum(1 for s in self._sessions if s.done)
-        return f"{len(self._sessions)} session(s) active(s) · {done_count} terminée(s)"
+        return f"{len(self._sessions)} active session(s) · {done_count} done"
 
     def _refresh_subtitle(self) -> None:
         self.query_one("#sessions-subtitle", Static).update(self._subtitle_text())
@@ -619,34 +622,34 @@ class TurnStatusLine(Static):
             glyph = _SPINNER_FRAMES[self._tick % len(_SPINNER_FRAMES)]
             txt.append(f"  {glyph} ", style="bold #a78bfa")
             if detail and detail not in ("working...", "reasoning..."):
-                txt.append(f"Réflexion · {detail}", style="#a1a1aa")
+                txt.append(f"Thinking · {detail}", style="#a1a1aa")
             else:
-                txt.append("Réflexion en cours…", style="#a1a1aa")
+                txt.append("Thinking…", style="#a1a1aa")
         elif st == AgentState.WRITING:
             glyph = _SPINNER_FRAMES[self._tick % len(_SPINNER_FRAMES)]
             txt.append(f"  {glyph} ", style="bold #4ade80")
-            txt.append(f"Écriture · {detail or 'fichier'}…", style="#a1a1aa")
+            txt.append(f"Writing · {detail or 'file'}…", style="#a1a1aa")
         elif st == AgentState.EXECUTING:
             glyph = _SPINNER_FRAMES[self._tick % len(_SPINNER_FRAMES)]
             txt.append(f"  {glyph} ", style="bold #a78bfa")
-            txt.append(f"Commande · {detail or 'outil'}…", style="#a1a1aa")
+            txt.append(f"Running · {detail or 'tool'}…", style="#a1a1aa")
         elif st == AgentState.RESPONDING:
             glyph = _WAVE_FRAMES[self._tick % len(_WAVE_FRAMES)]
             txt.append(f"  {glyph} ", style="bold #a78bfa")
-            txt.append("Réponse en cours…", style="#a1a1aa")
+            txt.append("Responding…", style="#a1a1aa")
         elif st == AgentState.PERMISSION:
             txt.append("  ⏳ ", style="bold #fbbf24")
             if detail == "question":
-                txt.append("En attente de votre réponse…", style="bold #fbbf24")
+                txt.append("Waiting for your answer…", style="bold #fbbf24")
             else:
-                txt.append(f"En attente d'approbation · {detail or 'outil'}", style="bold #fbbf24")
+                txt.append(f"Waiting for approval · {detail or 'tool'}", style="bold #fbbf24")
 
         if sess.turn_started_at is not None:
             elapsed = max(0.0, time.monotonic() - sess.turn_started_at)
             txt.append(f"  {elapsed:.1f}s", style="#52525b")
 
         if sess.prompt_queue:
-            txt.append(f"  ·  {len(sess.prompt_queue)} en file", style="#71717a")
+            txt.append(f"  ·  {len(sess.prompt_queue)} queued", style="#71717a")
 
         self.update(txt)
 
@@ -849,6 +852,14 @@ class AgentLauncherModal(ModalScreen[dict | None]):
         Binding("j", "cursor_down", "Down", show=False),
         Binding("k", "cursor_up", "Up", show=False),
         Binding("p", "cycle_mode", "Mode", show=False),
+        Binding("shift+tab", "cycle_mode", "Mode", show=False),
+        Binding("right", "cycle_mode", "Next Mode", show=False),
+        Binding("left", "prev_mode", "Prev Mode", show=False),
+        Binding("1", "pick_mode(0)", "1", show=False),
+        Binding("2", "pick_mode(1)", "2", show=False),
+        Binding("3", "pick_mode(2)", "3", show=False),
+        Binding("4", "pick_mode(3)", "4", show=False),
+        Binding("5", "pick_mode(4)", "5", show=False),
         Binding("w", "toggle_worktree", "Worktree", show=False),
         Binding("c", "toggle_continue", "Continue", show=False),
         Binding("m", "toggle_model_input", "Model", show=False),
@@ -863,17 +874,29 @@ class AgentLauncherModal(ModalScreen[dict | None]):
         order = ("claude", "agy")
         self._ordered: list[AgentAdapter] = [ADAPTERS[k] for k in order if k in ADAPTERS]
         self._selected_adapter: AgentAdapter = self._ordered[0]
-        self._mode_idx: int = 0
+        raw_dm = load_settings().get("default_modes")
+        self._saved_modes: dict[str, str] = dict(raw_dm) if isinstance(raw_dm, dict) else {}
+        self._mode_idx: int = self._default_mode_index(self._selected_adapter)
         self._continue_session: bool = False
         self._use_worktree: bool = False
 
+    def _default_mode_index(self, adapter: AgentAdapter) -> int:
+        modes = adapter.permission_modes or ("default",)
+        saved = self._saved_modes.get(adapter.name)
+        if saved and saved in modes:
+            return modes.index(saved)
+        if adapter.default_permission_mode in modes:
+            return modes.index(adapter.default_permission_mode)
+        return 0
+
     def compose(self):
         title = "◈ Select an Agent" if self._initial else "◈ New Parallel Session"
-        subtitle = "Claude Code & Antigravity CLI · arrow/jk to navigate, Enter to launch"
+        subtitle = "Claude Code & Antigravity CLI · ↑↓/jk agent · 1-5/←→/p mode · Enter launch"
         with Vertical(id="launcher-dialog"):
             yield Static(title, id="launcher-title", markup=False)
             yield Static(subtitle, id="launcher-subtitle", markup=False)
             yield ListView(id="launcher-list")
+            yield Static("", id="launcher-mode-bar", markup=False)
             yield Static("", id="launcher-config-line", markup=False)
             yield Input(
                 id="launcher-model",
@@ -886,7 +909,7 @@ class AgentLauncherModal(ModalScreen[dict | None]):
                 compact=True,
             )
             yield Static(
-                "↑↓/jk select · Enter launch · p mode · w worktree · c continue · r resume · m model · Esc cancel",
+                "↑↓/jk agent · 1-5/←→/p mode · Enter launch · w worktree · c continue · r resume · m model · Esc cancel",
                 classes="modal-hints",
                 markup=False,
             )
@@ -902,7 +925,7 @@ class AgentLauncherModal(ModalScreen[dict | None]):
                 default_idx = idx
                 found_preferred = True
         self._selected_adapter = self._ordered[default_idx]
-        self._mode_idx = 0
+        self._mode_idx = self._default_mode_index(self._selected_adapter)
         lv.index = default_idx
         self._refresh_config_line()
         lv.focus()
@@ -922,8 +945,24 @@ class AgentLauncherModal(ModalScreen[dict | None]):
         )
 
     def _refresh_config_line(self) -> None:
+        modes = self._current_modes()
         mode = self._current_mode()
         info = get_permission_mode_info(mode)
+
+        bar = Text(no_wrap=False)
+        bar.append("Mode: ", style="#71717a")
+        for idx, slug in enumerate(modes):
+            m_info = get_permission_mode_info(slug)
+            selected = slug == mode
+            if idx > 0:
+                bar.append("  ", style="")
+            if selected:
+                sel_style = m_info.style if m_info.style.startswith("bold") else f"bold {m_info.style}"
+                bar.append(f"[{idx + 1} {m_info.icon} {m_info.label}]", style=sel_style)
+            else:
+                bar.append(f"{idx + 1} {m_info.label}", style="#52525b")
+        self.query_one("#launcher-mode-bar", Static).update(bar)
+
         model_val = self.query_one("#launcher-model", Input).value.strip() or "default"
         resume_val = self.query_one("#launcher-resume", Input).value.strip()
         cfg = Text()
@@ -934,7 +973,7 @@ class AgentLauncherModal(ModalScreen[dict | None]):
         cfg.append(model_val, style="bold #e4e4e7")
         if self._use_worktree:
             cfg.append("   ·   ", style="#71717a")
-            cfg.append("⎇ worktree isolé", style="bold #c4b5fd")
+            cfg.append("⎇ isolated worktree", style="bold #c4b5fd")
         if resume_val:
             cfg.append("   ·   Resume: ", style="#71717a")
             cfg.append(resume_val[:12], style="bold #4ade80")
@@ -947,7 +986,7 @@ class AgentLauncherModal(ModalScreen[dict | None]):
         if isinstance(event.item, LauncherItem):
             if event.item.adapter.name != self._selected_adapter.name:
                 self._selected_adapter = event.item.adapter
-                self._mode_idx = 0
+                self._mode_idx = self._default_mode_index(self._selected_adapter)
                 self._refresh_config_line()
 
     def _emit_choice(self) -> None:
@@ -962,6 +1001,7 @@ class AgentLauncherModal(ModalScreen[dict | None]):
         model = self.query_one("#launcher-model", Input).value.strip() or None
         resume_id = self.query_one("#launcher-resume", Input).value.strip() or None
         mode = self._current_mode()
+        save_settings({"default_modes": {adapter.name: mode}})
         self.dismiss(
             {
                 "adapter_name": adapter.name,
@@ -998,6 +1038,21 @@ class AgentLauncherModal(ModalScreen[dict | None]):
         modes = self._current_modes()
         self._mode_idx = (self._mode_idx + 1) % len(modes)
         self._refresh_config_line()
+
+    def action_prev_mode(self) -> None:
+        if self._input_focused():
+            return
+        modes = self._current_modes()
+        self._mode_idx = (self._mode_idx - 1) % len(modes)
+        self._refresh_config_line()
+
+    def action_pick_mode(self, idx: int) -> None:
+        if self._input_focused():
+            return
+        modes = self._current_modes()
+        if 0 <= idx < len(modes):
+            self._mode_idx = idx
+            self._refresh_config_line()
 
     def action_toggle_worktree(self) -> None:
         if self._input_focused():
@@ -1061,7 +1116,7 @@ class PermissionModeItem(ListItem):
         txt.append(f"{info.icon} {info.label}", style=label_style)
         txt.append(f" ({info.slug})", style="#71717a")
         if is_active:
-            txt.append("  [ACTIF]", style="bold #a78bfa")
+            txt.append("  [ACTIVE]", style="bold #a78bfa")
         if info.dangerous:
             txt.append("  ⚠", style="bold #fbbf24")
         txt.append(f"\n    {info.description}", style="#a1a1aa")
@@ -1092,18 +1147,18 @@ class PermissionModeModal(ModalScreen[str | None]):
     def compose(self):
         with Vertical(id="mode-dialog"):
             yield Static(
-                f"◈ Mode d'exécution · {self._adapter.display_name}",
+                f"◈ Execution Mode · {self._adapter.display_name}",
                 id="mode-title",
                 markup=False,
             )
             yield Static(
-                "Choisis le niveau d'autonomie de l'agent (aucune action lancée tant que tu ne valides pas)",
+                "Choose the agent autonomy level (no action runs until you confirm)",
                 id="mode-subtitle",
                 markup=False,
             )
             yield ListView(id="mode-list")
             yield Static(
-                "↑↓/jk naviguer · Shift+Tab suivant · 1-5 choix direct · Entrée valider · Échap annuler",
+                "↑↓/jk navigate · Shift+Tab next · 1-5 quick pick · Enter confirm · Esc cancel",
                 classes="modal-hints",
                 markup=False,
             )
@@ -1172,11 +1227,11 @@ class ResumeConversationItem(ListItem):
 
         meta_parts: list[str] = [conversation.id[:8]]
         if conversation.done:
-            meta_parts.append("terminée")
+            meta_parts.append("done")
         if conversation.git_branch:
             meta_parts.append(f"⎇ {conversation.git_branch}")
         if conversation.turns > 0:
-            meta_parts.append(f"{conversation.turns} tours")
+            meta_parts.append(f"{conversation.turns} turns")
         if conversation.model:
             meta_parts.append(conversation.model)
         if show_workspace and conversation.cwd:
@@ -1235,22 +1290,22 @@ class ResumeConversationModal(ModalScreen[tuple[str, SavedConversation] | None])
 
     def compose(self):
         with Vertical(id="resume-dialog"):
-            yield Static("◈ Reprendre une conversation", id="resume-title", markup=False)
-            yield Static("Chargement des conversations…", id="resume-subtitle", markup=False)
+            yield Static("◈ Resume Conversation", id="resume-title", markup=False)
+            yield Static("Loading conversations…", id="resume-subtitle", markup=False)
             yield Input(
                 id="resume-filter",
-                placeholder="Filtrer par titre, ID, branche ou modèle… (Entrée liste · Échap retour)",
+                placeholder="Filter by title, ID, branch, or model… (Enter list · Esc back)",
                 compact=True,
             )
             yield Input(
                 id="resume-rename",
-                placeholder="Renommer la conversation (Entrée valider · Échap annuler)…",
+                placeholder="Rename conversation (Enter save · Esc cancel)…",
                 compact=True,
             )
             yield ListView(id="resume-list")
             yield RichLog(id="resume-preview", highlight=False, markup=False, wrap=True)
             yield Static(
-                "↑↓/jk · Entrée reprendre · o onglet · e renommer · m terminée · d supprimer · h masquer ✓ · / filtrer · f agent · a dossiers · Échap",
+                "↑↓/jk · Enter resume · o tab · e rename · m done · d delete · h hide ✓ · / filter · f agent · a folders · Esc",
                 classes="modal-hints",
                 markup=False,
             )
@@ -1277,19 +1332,19 @@ class ResumeConversationModal(ModalScreen[tuple[str, SavedConversation] | None])
     def _update_subtitle(self) -> None:
         if self._pending_delete_key is not None:
             self.query_one("#resume-subtitle", Static).update(
-                "⚠ Appuyer encore sur 'd' pour supprimer définitivement · Échap annuler"
+                "⚠ Press 'd' again to permanently delete · Esc cancel"
             )
             return
-        agent_label = self._agent_filter or "Tous"
-        scope_label = "tous dossiers" if self._all_workspaces else (self._cwd.name or str(self._cwd))
+        agent_label = self._agent_filter or "All"
+        scope_label = "all folders" if self._all_workspaces else (self._cwd.name or str(self._cwd))
         if self._loading:
-            msg = f"Chargement · Agent: {agent_label} · Dossier: {scope_label}…"
+            msg = f"Loading · Agent: {agent_label} · Folder: {scope_label}…"
         else:
             count = len(self._filtered_items)
             done_total = sum(1 for c in self._all_items if c.done)
-            hide_note = " · ✓ masquées" if self._hide_done else ""
+            hide_note = " · ✓ hidden" if self._hide_done else ""
             done_note = f" ({done_total} ✓)" if done_total else ""
-            msg = f"{count} conversation(s){done_note} · Agent: {agent_label} · Dossier: {scope_label}{hide_note}"
+            msg = f"{count} conversation(s){done_note} · Agent: {agent_label} · Folder: {scope_label}{hide_note}"
         self.query_one("#resume-subtitle", Static).update(msg)
 
     async def _rebuild_list(
@@ -1317,7 +1372,7 @@ class ResumeConversationModal(ModalScreen[tuple[str, SavedConversation] | None])
 
         await lv.clear()
         if not filtered:
-            msg = "Aucune conversation sauvegardée trouvée pour ce filtre."
+            msg = "No saved conversations found for this filter."
             self._render_preview(None, empty_message=msg)
             return
 
@@ -1350,13 +1405,13 @@ class ResumeConversationModal(ModalScreen[tuple[str, SavedConversation] | None])
         header.append(f"{conv.adapter}", style="bold #c4b5fd")
         header.append(f" · {conv.id}", style="dim #71717a")
         if conv.done:
-            header.append(" · ✓ terminée", style="bold #4ade80")
+            header.append(" · ✓ done", style="bold #4ade80")
         if conv.cwd:
             header.append(f" · {conv.cwd}", style="dim #52525b")
         prev.write(header)
 
         if not conv.preview:
-            prev.write(Text("  (Aucun aperçu textuel local — reprise complète par ID)", style="dim #52525b"))
+            prev.write(Text("  (No local text preview — full resume by ID)", style="dim #52525b"))
             return
 
         for turn in conv.preview[-4:]:
@@ -1613,18 +1668,18 @@ class DiffCommentModal(ModalScreen[tuple[str, str] | None]):
         preview_rich, _ = render_diff_with_hunks(preview_raw, file_path=self._path)
         with Vertical(id="comment-dialog"):
             yield Static(
-                f"◈ Commentaire de review · {self._path}",
+                f"◈ Review comment · {self._path}",
                 id="comment-title",
                 markup=False,
             )
             yield Static(preview_rich, id="comment-preview")
             yield Input(
                 id="comment-input",
-                placeholder="Explique ce qu'il faut changer (Entrée = envoyer · Ctrl+A = ajouter au lot · Échap = annuler)…",
+                placeholder="Explain what needs to change (Enter = send · Ctrl+A = add to batch · Esc = cancel)…",
                 compact=True,
             )
             yield Static(
-                "Entrée envoyer immédiatement  ·  Ctrl+A ajouter au lot (C pour tout envoyer)  ·  Échap annuler",
+                "Enter send immediately  ·  Ctrl+A add to batch (C to send all)  ·  Esc cancel",
                 classes="modal-hints",
                 markup=False,
             )
@@ -1685,19 +1740,19 @@ class ShipDiffModal(ModalScreen[dict[str, object] | None]):
     def _build_summary_text(self) -> Text:
         info = self._publish_info
         txt = Text(no_wrap=False)
-        txt.append("Branche : ", style="#71717a")
+        txt.append("Branch: ", style="#71717a")
         txt.append(info.branch, style="bold #c4b5fd")
         if self._is_worktree:
             txt.append(" [worktree]", style="#a78bfa")
         txt.append("  →  ", style="#52525b")
         if info.detached:
-            txt.append("HEAD détaché (push indisponible)", style="#fbbf24")
+            txt.append("detached HEAD (push unavailable)", style="#fbbf24")
         elif info.upstream:
             txt.append(info.upstream, style="#4ade80")
         elif info.remote:
-            txt.append(f"nouveau upstream {info.remote}/{info.branch}", style="#fbbf24")
+            txt.append(f"new upstream {info.remote}/{info.branch}", style="#fbbf24")
         else:
-            txt.append("aucun remote configuré", style="#f87171")
+            txt.append("no remote configured", style="#f87171")
 
         if info.ahead or info.behind:
             txt.append("  ·  ", style="#52525b")
@@ -1711,20 +1766,20 @@ class ShipDiffModal(ModalScreen[dict[str, object] | None]):
         if self._has_changes:
             files = self._repo_state.files
             txt.append(
-                f"\n{len(files)} fichier(s) modifié(s) · +{self._repo_state.total_additions} -{self._repo_state.total_deletions}",
+                f"\n{len(files)} modified file(s) · +{self._repo_state.total_additions} -{self._repo_state.total_deletions}",
                 style="#e4e4e7",
             )
             txt.append(
-                f"  ({self._staged_count} stagé(s), {self._unstaged_count} non stagé(s))",
+                f"  ({self._staged_count} staged, {self._unstaged_count} unstaged)",
                 style="#71717a",
             )
             for fc in files[:5]:
                 txt.append(f"\n  {fc.status} {fc.path}", style="#a1a1aa")
             if len(files) > 5:
-                txt.append(f"\n  … (+{len(files) - 5} autres)", style="#71717a")
+                txt.append(f"\n  … (+{len(files) - 5} more)", style="#71717a")
         else:
             txt.append(
-                "\n✓ Arbre de travail propre · commits locaux prêts à pusher.",
+                "\n✓ Clean working tree · local commits ready to push.",
                 style="#4ade80",
             )
         return txt
@@ -1732,29 +1787,29 @@ class ShipDiffModal(ModalScreen[dict[str, object] | None]):
     def _refresh_lines(self, *, error_msg: str | None = None) -> None:
         opts = Text(no_wrap=False)
         if self._has_changes:
-            opts.append("[Ctrl+F] Portée : ", style="#71717a")
+            opts.append("[Ctrl+F] Scope: ", style="#71717a")
             if self._stage_all:
-                opts.append("tout stager (git add -A)", style="bold #e4e4e7")
+                opts.append("stage all (git add -A)", style="bold #e4e4e7")
             else:
-                opts.append(f"stagés uniquement ({self._staged_count})", style="bold #c4b5fd")
+                opts.append(f"staged only ({self._staged_count})", style="bold #c4b5fd")
             if not self._can_toggle_scope:
                 opts.append(" (auto)", style="#52525b")
             opts.append("   ·   ", style="#52525b")
 
-        opts.append("[Tab] Push : ", style="#71717a")
+        opts.append("[Tab] Push: ", style="#71717a")
         if not self._can_push:
-            opts.append("INDISPONIBLE", style="bold #f87171")
+            opts.append("UNAVAILABLE", style="bold #f87171")
         elif self._do_push:
             opts.append("ON", style="bold #4ade80")
         else:
-            opts.append("OFF (commit local)", style="#a1a1aa")
+            opts.append("OFF (local commit)", style="#a1a1aa")
 
         if self._has_active_session:
-            opts.append("   ·   [Ctrl+Y] Done : ", style="#71717a")
+            opts.append("   ·   [Ctrl+Y] Done: ", style="#71717a")
             if self._mark_done:
-                opts.append("✓ marquer terminée", style="bold #a78bfa")
+                opts.append("✓ mark done", style="bold #a78bfa")
             else:
-                opts.append("non", style="#71717a")
+                opts.append("no", style="#71717a")
 
         self.query_one("#ship-options", Static).update(opts)
 
@@ -1764,31 +1819,31 @@ class ShipDiffModal(ModalScreen[dict[str, object] | None]):
         elif not self._has_changes:
             if self._can_push:
                 target = self._publish_info.upstream or f"{self._publish_info.remote}/{self._publish_info.branch}"
-                action_txt.append("Entrée → ", style="bold #c4b5fd")
-                action_txt.append(f"Git direct : git push → {target}", style="#4ade80")
+                action_txt.append("Enter → ", style="bold #c4b5fd")
+                action_txt.append(f"Direct Git: git push → {target}", style="#4ade80")
             else:
-                action_txt.append("Impossible de pusher (aucun remote ou HEAD détaché).", style="#f87171")
+                action_txt.append("Cannot push (no remote or detached HEAD).", style="#f87171")
         else:
             msg = self.query_one("#ship-message", Input).value.strip()
             push_verb = " + push" if self._do_push else ""
             if msg:
-                scope_verb = "stage + commit" if self._stage_all else "commit stagés"
-                action_txt.append("Entrée → ", style="bold #4ade80")
-                action_txt.append(f"Git direct : {scope_verb}{push_verb}", style="#e4e4e7")
+                scope_verb = "stage + commit" if self._stage_all else "commit staged"
+                action_txt.append("Enter → ", style="bold #4ade80")
+                action_txt.append(f"Direct Git: {scope_verb}{push_verb}", style="#e4e4e7")
                 if self._has_active_session:
                     action_txt.append("   ·   Ctrl+G → via agent", style="#a78bfa")
             elif self._has_active_session:
-                action_txt.append("Entrée / Ctrl+G → ", style="bold #a78bfa")
-                action_txt.append(f"L'agent valide, commit{push_verb}", style="#e4e4e7")
+                action_txt.append("Enter / Ctrl+G → ", style="bold #a78bfa")
+                action_txt.append(f"Agent validates, commits{push_verb}", style="#e4e4e7")
             else:
-                action_txt.append("Saisis un message de commit pour exécuter en Git direct.", style="#fbbf24")
+                action_txt.append("Enter a commit message to run direct Git.", style="#fbbf24")
 
         self.query_one("#ship-action-line", Static).update(action_txt)
 
     def compose(self):
         with Vertical(id="ship-dialog"):
             yield Static(
-                f"◈ Valider & Push · {self._publish_info.branch}",
+                f"◈ Validate & Push · {self._publish_info.branch}",
                 id="ship-title",
                 markup=False,
             )
@@ -1797,12 +1852,12 @@ class ShipDiffModal(ModalScreen[dict[str, object] | None]):
             if self._has_changes:
                 yield Input(
                     id="ship-message",
-                    placeholder="Message de commit (vide + Entrée = agent auto · rempli + Entrée = Git direct)…",
+                    placeholder="Commit message (empty + Enter = auto agent · filled + Enter = direct Git)…",
                     compact=True,
                 )
             yield Static("", id="ship-action-line")
             yield Static(
-                "Entrée valider · Ctrl+G via agent · Ctrl+F portée · Tab push · Ctrl+Y done · Échap",
+                "Enter confirm · Ctrl+G via agent · Ctrl+F scope · Tab push · Ctrl+Y done · Esc",
                 classes="modal-hints",
                 markup=False,
             )
@@ -1829,7 +1884,7 @@ class ShipDiffModal(ModalScreen[dict[str, object] | None]):
         msg = self.query_one("#ship-message", Input).value.strip() if self._has_changes else ""
         if force_agent:
             if not self._has_active_session:
-                self._refresh_lines(error_msg="✖ Aucune session agent active pour déléguer.")
+                self._refresh_lines(error_msg="✖ No active agent session to delegate to.")
                 return
             self.dismiss(
                 {
@@ -1844,7 +1899,7 @@ class ShipDiffModal(ModalScreen[dict[str, object] | None]):
 
         if not self._has_changes:
             if not self._can_push:
-                self._refresh_lines(error_msg="✖ Impossible de pusher (aucun remote ou HEAD détaché).")
+                self._refresh_lines(error_msg="✖ Cannot push (no remote or detached HEAD).")
                 return
             self.dismiss(
                 {
@@ -2215,7 +2270,7 @@ class ToolOutputsModal(ModalScreen[None]):
         lv = self.query_one("#tools-list", ListView)
         if not self._records:
             out = self.query_one("#tools-output", RichLog)
-            out.write(Text("Aucun appel d'outil enregistré dans cette session.", style="#71717a"))
+            out.write(Text("No tool calls recorded in this session.", style="#71717a"))
             lv.focus()
             return
         for rec in self._records:
@@ -2381,6 +2436,8 @@ class CommandInput(TextArea):
         last_row = max(0, len(lines) - 1)
         self.move_cursor((last_row, len(lines[-1])))
         self.sync_height()
+        if self.is_mounted:
+            self.call_after_refresh(self.sync_height)
 
     @property
     def cursor_position(self) -> int:
@@ -2400,9 +2457,16 @@ class CommandInput(TextArea):
         self.move_cursor((row, col))
 
     def sync_height(self) -> None:
-        line_count = max(1, self.text.count("\n") + 1)
-        target_h = min(6, line_count)
+        wrapped_h = getattr(getattr(self, "wrapped_document", None), "height", None)
+        if isinstance(wrapped_h, int) and wrapped_h >= 1:
+            line_count = wrapped_h
+        else:
+            line_count = max(1, self.text.count("\n") + 1)
+        target_h = min(6, max(1, line_count))
         self.styles.height = target_h
+
+    def on_resize(self, _event: events.Resize) -> None:
+        self.call_after_refresh(self.sync_height)
 
     def record_history(self, value: str) -> None:
         cleaned = value.strip()
@@ -2435,6 +2499,7 @@ class CommandInput(TextArea):
             return
 
         await super()._on_key(event)
+        self.sync_height()
 
     def action_cursor_up(self, select: bool = False) -> None:
         if not select and self.cursor_location[0] == 0 and self._history:

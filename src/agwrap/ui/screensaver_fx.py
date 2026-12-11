@@ -566,7 +566,7 @@ def render_screensaver_frame(
             w,
             h,
             h - 2,
-            [("Espace scène · d désactiver · touche pour reprendre", _ST_HUD_HINT)],
+            [("Space scene · d disable · any key to resume", _ST_HUD_HINT)],
         )
 
     out = Text(no_wrap=True)

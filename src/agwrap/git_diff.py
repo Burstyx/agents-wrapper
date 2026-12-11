@@ -525,9 +525,9 @@ async def create_session_worktree(
     root = await _resolve_root(cwd)
     rc, top_out, _ = await _run_git(cwd, "rev-parse", "--show-toplevel")
     if rc != 0 or not top_out.strip():
-        return False, None, None, "Pas dans un dépôt Git : impossible de créer un worktree."
+        return False, None, None, "Not in a Git repository: cannot create a worktree."
     if not await _has_head(root):
-        return False, None, None, "Aucun commit HEAD : faites un premier commit avant d'utiliser un worktree."
+        return False, None, None, "No HEAD commit yet: make an initial commit before using a worktree."
 
     raw_slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", (name_hint or "").strip()).strip("-.").lower()
     base_slug = (raw_slug or "session")[:32]
@@ -548,8 +548,8 @@ async def create_session_worktree(
 
     w_rc, _, err = await _run_git(root, "worktree", "add", "-b", branch, str(wt_path), "HEAD")
     if w_rc != 0:
-        return False, None, None, err.strip() or f"Échec création worktree {branch}"
-    return True, wt_path.resolve(), branch, f"Worktree créé : {branch} ({wt_path})"
+        return False, None, None, err.strip() or f"Failed to create worktree {branch}"
+    return True, wt_path.resolve(), branch, f"Worktree created: {branch} ({wt_path})"
 
 
 async def list_repo_worktrees(cwd: Path) -> list[dict[str, str]]:
@@ -600,25 +600,25 @@ async def remove_session_worktree(
     if branch and branch.startswith("agwrap/"):
         del_flag = "-D" if force else "-d"
         await _run_git(repo_root, "branch", del_flag, branch)
-    return True, f"Worktree supprimé ({branch or wt_path.name})"
+    return True, f"Worktree removed ({branch or wt_path.name})"
 
 
 async def merge_worktree_branch(repo_root: Path, branch: str) -> tuple[bool, str]:
     """Merge a worktree branch into the main repository checkout cleanly."""
     clean_branch = (branch or "").strip()
     if not clean_branch:
-        return False, "Aucune branche worktree associée à cette session."
+        return False, "No worktree branch associated with this session."
     state = await get_repo_state(repo_root)
     if any(not f.untracked for f in state.files):
         return (
             False,
-            "Le dépôt principal contient des modifications non commitées : commitez ou stashez avant de merger.",
+            "Main repository has uncommitted changes: commit or stash before merging.",
         )
     rc, out, err = await _run_git(repo_root, "merge", "--no-edit", clean_branch)
     if rc == 0:
         msg = out.strip().splitlines()[-1] if out.strip() else f"Merged {clean_branch}"
         return True, f"Merge OK · {msg}"
-    return False, err.strip() or out.strip() or f"Conflit lors du merge de {clean_branch}"
+    return False, err.strip() or out.strip() or f"Merge conflict while merging {clean_branch}"
 
 
 async def get_publish_info(cwd: Path) -> GitPublishInfo:
@@ -701,8 +701,8 @@ async def stage_all_changes(cwd: Path) -> tuple[bool, str]:
     root = await _resolve_root(cwd)
     rc, _, err = await _run_git(root, "add", "-A")
     if rc == 0:
-        return True, "Tous les changements stagés"
-    return False, err.strip() or "Échec git add -A"
+        return True, "All changes staged"
+    return False, err.strip() or "git add -A failed"
 
 
 async def commit_changes(
@@ -714,7 +714,7 @@ async def commit_changes(
     """Commit staged (or all) changes in the Git repository."""
     clean_msg = message.strip()
     if not clean_msg:
-        return False, "Message de commit vide.", None
+        return False, "Empty commit message.", None
     root = await _resolve_root(cwd)
     if stage_all:
         ok_stage, stage_msg = await stage_all_changes(root)
@@ -724,24 +724,24 @@ async def commit_changes(
     if await _has_head(root):
         rc_q, _, _ = await _run_git(root, "diff", "--cached", "--quiet")
         if rc_q == 0:
-            return False, "Aucun changement stagé à commiter.", None
+            return False, "No staged changes to commit.", None
     else:
         _, st_out, _ = await _run_git(root, "status", "--porcelain=v1")
         has_staged = any(
             len(line) >= 2 and line[0] not in (" ", "?") for line in st_out.splitlines()
         )
         if not has_staged:
-            return False, "Aucun changement stagé à commiter.", None
+            return False, "No staged changes to commit.", None
 
     rc, out, err = await _run_git(root, "commit", "-m", clean_msg)
     if rc != 0:
-        return False, err.strip() or out.strip() or "Échec du commit Git.", None
+        return False, err.strip() or out.strip() or "Git commit failed.", None
 
     s_rc, sha_out, _ = await _run_git(root, "rev-parse", "--short", "HEAD")
     sha = sha_out.strip() if s_rc == 0 and sha_out.strip() else None
     first_line = clean_msg.splitlines()[0]
-    prefix = f"Commit {sha} créé" if sha else "Commit créé"
-    return True, f"{prefix} : {first_line}", sha
+    prefix = f"Commit {sha} created" if sha else "Commit created"
+    return True, f"{prefix}: {first_line}", sha
 
 
 async def push_branch(
@@ -752,13 +752,13 @@ async def push_branch(
     """Push current branch non-interactively to its upstream or primary remote."""
     info = await get_publish_info(cwd)
     if not info.is_git_repo or info.root is None:
-        return False, "Pas dans un dépôt Git."
+        return False, "Not in a Git repository."
     if info.detached:
-        return False, "HEAD détaché : bascule sur une branche avant de pusher."
+        return False, "Detached HEAD: switch to a branch before pushing."
     if info.unborn:
-        return False, "Aucun commit à pusher."
+        return False, "No commits to push."
     if info.upstream is None and not info.remote:
-        return False, "Aucun remote Git configuré (git remote add origin <url>)."
+        return False, "No Git remote configured (git remote add origin <url>)."
 
     if info.upstream:
         args = ["push"]
@@ -773,9 +773,9 @@ async def push_branch(
     if rc == 0:
         combined = out + "\n" + err
         if "Everything up-to-date" in combined:
-            return True, f"Déjà à jour sur {target}"
-        return True, f"Push réussi → {target}"
-    return False, err.strip() or out.strip() or f"Échec du push vers {target}"
+            return True, f"Already up-to-date on {target}"
+        return True, f"Pushed → {target}"
+    return False, err.strip() or out.strip() or f"Push failed to {target}"
 
 
 async def commit_and_push(
@@ -794,11 +794,11 @@ async def commit_and_push(
             return True, c_msg
         ok_p, p_msg = await push_branch(cwd)
         if not ok_p:
-            return False, f"{c_msg} · ⚠ Push échoué : {p_msg}"
+            return False, f"{c_msg} · ⚠ Push failed: {p_msg}"
         return True, f"{c_msg} · {p_msg}"
     if push:
         return await push_branch(cwd)
-    return False, "Message de commit requis."
+    return False, "Commit message required."
 
 
 _DIFF_SYNTAX_STYLE = get_style_by_name("monokai")

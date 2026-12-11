@@ -166,6 +166,10 @@ class AgentSession:
         self.state: AgentState = AgentState.STOPPED
         self.state_detail: str = ""
         self.stats_label: str | None = None
+        self.last_turn_tokens: int | None = None
+        self.last_turn_cost_usd: float | None = None
+        self.last_usage_data: Any = None
+        self.last_usage_raw: str = ""
         self.context_tokens: int | None = None
         self.context_window: int | None = None
         self.entries: list[RenderableType] = []
@@ -174,6 +178,8 @@ class AgentSession:
         self.thinking_started_at: float | None = None
         self.turn_started_at: float | None = None
         self._last_chat_phase: AgentState | None = None
+        self._turn_header_emitted: bool = False
+        self.last_assistant_text: str = ""
         self.last_thinking: ThinkingEntry | None = None
         self.thinking_expanded: bool = False
         self.pending_permission: PermissionRequestEvent | None = None
@@ -232,7 +238,25 @@ class AgentSession:
             text.append(message, style="dim #71717a")
         self._append_row(text)
 
+    def _adapter_accent(self) -> str:
+        return "#38bdf8" if self.adapter.name == "agy" else "#a78bfa"
+
+    def _ensure_turn_header(self) -> None:
+        if self._turn_header_emitted:
+            return
+        self._turn_header_emitted = True
+        accent = self._adapter_accent()
+        ts_str = time.strftime("%H:%M")
+        hdr = Text()
+        hdr.append("╭─ ", style=f"bold {accent}")
+        hdr.append(f"◈ {self.adapter.display_name}", style=f"bold {accent}")
+        hdr.append(f" · {ts_str}", style="dim #52525b")
+        self._append_row(hdr)
+
     def append_user_echo(self, line: str) -> None:
+        self._turn_header_emitted = False
+        if self.entries:
+            self._append_row(Text(""))
         lines = line.splitlines() or [""]
         text = Text()
         text.append("❯ ", style="bold #a78bfa")
@@ -262,14 +286,16 @@ class AgentSession:
         if self.turn_started_at is None or state == self._last_chat_phase:
             return
         self._last_chat_phase = state
+        self._ensure_turn_header()
         row = Text()
+        row.append("│ ", style=f"dim {self._adapter_accent()}")
         if state == AgentState.THINKING:
             if detail and detail not in ("working...", "reasoning..."):
-                row.append(f"  ◈ Réflexion · {detail}", style="dim #71717a")
+                row.append(f"◈ Thinking · {detail}", style="dim #71717a")
             else:
-                row.append("  ◈ Réflexion en cours…", style="dim #71717a")
+                row.append("◈ Thinking…", style="dim #71717a")
         elif state == AgentState.RESPONDING:
-            row.append("  ≈ Réponse en cours…", style="dim #71717a")
+            row.append("≈ Responding…", style="dim #71717a")
         else:
             return
         self._append_row(row)
@@ -279,7 +305,7 @@ class AgentSession:
         if not turns:
             return
         header = Text()
-        header.append(f"  ◈ Aperçu des derniers échanges ({conversation_id[:8]})", style="dim #71717a")
+        header.append(f"  ◈ Recent exchange preview ({conversation_id[:8]})", style="dim #71717a")
         self._append_row(header)
         for turn in turns:
             snippet = _first_line_preview(turn.text, limit=140)
@@ -376,7 +402,7 @@ class AgentSession:
             self.append_note("Active agent process is not running.", error=True)
             return
         await self.transport.interrupt_turn()
-        self.append_note("Interruption envoyée au tour actif.")
+        self.append_note("Interrupt sent to active turn.")
 
     def clear_entries(self) -> None:
         self.entries.clear()
@@ -393,12 +419,12 @@ class AgentSession:
     async def switch_model(self, model: str) -> None:
         target = model.strip()
         if not target:
-            self.append_note(f"Modèle actif : {self.model or 'default'}")
+            self.append_note(f"Active model: {self.model or 'default'}")
             return
         self.model = target
         ok = await self.transport.set_model(target)
         if not ok:
-            self.append_note(f"Modèle réglé sur {target} (actif au prochain démarrage).")
+            self.append_note(f"Model set to {target} (active on next start).")
         self._emit("state")
 
     async def switch_permission_mode(self, mode: str) -> None:
@@ -406,25 +432,25 @@ class AgentSession:
         current = self.permission_mode or self.adapter.default_permission_mode
         if not raw:
             cur_info = get_permission_mode_info(current)
-            self.append_note(f"Mode actif : {cur_info.icon} {cur_info.label} ({current})")
+            self.append_note(f"Active mode: {cur_info.icon} {cur_info.label} ({current})")
             return
         target = resolve_permission_mode(self.adapter, raw)
         if target is None:
             valid = ", ".join(self.adapter.permission_modes)
             self.append_note(
-                f"Mode inconnu «{raw}». Modes valides : {valid}",
+                f"Unknown mode '{raw}'. Valid modes: {valid}",
                 error=True,
             )
             return
         info = get_permission_mode_info(target)
         if target == current and self.transport.is_running:
-            self.append_note(f"Mode déjà actif : {info.icon} {info.label} ({target})")
+            self.append_note(f"Mode already active: {info.icon} {info.label} ({target})")
             return
         self.permission_mode = target
         ok = await self.transport.set_permission_mode(target)
         if not ok:
             self.append_note(
-                f"Mode réglé sur {info.icon} {info.label} ({target}) — actif au prochain démarrage."
+                f"Mode set to {info.icon} {info.label} ({target}) — active on next start."
             )
         self._emit("state")
 
@@ -498,7 +524,7 @@ class AgentSession:
             if self.transport.is_running:
                 self.state = AgentState.IDLE
                 self.state_detail = ""
-            self.append_note("Session réinitialisée.")
+            self.append_note("Session reset.")
             self._emit("thinking")
             self._emit("tools")
             self._emit("state")
@@ -510,7 +536,7 @@ class AgentSession:
                 await self.switch_model(arg)
                 return
             if self.adapter.name == "claude":
-                self.append_note(f"Modèle actif : {self.model or 'default'}. Usage : /model <slug>")
+                self.append_note(f"Active model: {self.model or 'default'}. Usage: /model <slug>")
                 return
 
         if head == "/mode":
@@ -519,7 +545,7 @@ class AgentSession:
                 await self.switch_permission_mode(arg)
             else:
                 modes = ", ".join(self.adapter.permission_modes)
-                self.append_note(f"Mode actif : {self.permission_mode} ({modes})")
+                self.append_note(f"Active mode: {self.permission_mode} ({modes})")
             return
 
         if head == "/resume" and arg:
@@ -538,7 +564,7 @@ class AgentSession:
             self.prompt_queue.append(text)
             preview = _first_line_preview(text, limit=70)
             row = Text()
-            row.append(f"  ⏳ En file ({len(self.prompt_queue)}) · ", style="dim #71717a")
+            row.append(f"  ⏳ Queued ({len(self.prompt_queue)}) · ", style="dim #71717a")
             row.append(preview, style="dim #52525b")
             self._append_row(row)
             self._emit("state")
@@ -624,9 +650,9 @@ class AgentSession:
             )
             if answers is not None:
                 summary = "; ".join(f"{k}: {v}" for k, v in list(answers.items())[:2])
-                self.append_note(f"Réponse envoyée · {summary}")
+                self.append_note(f"Answer sent · {summary}")
             else:
-                self.append_note("Question ignorée.")
+                self.append_note("Question skipped.")
             self._set_state(AgentState.THINKING, "reasoning...")
             self._log_chat_status(AgentState.THINKING)
         except Exception as exc:
@@ -651,6 +677,8 @@ class AgentSession:
 
     def _flush_delta_buf(self) -> None:
         if self.delta_buf.strip():
+            self._ensure_turn_header()
+            self.last_assistant_text = self.delta_buf.strip()
             self._append_row(render_assistant_markdown(self.delta_buf))
             self._record_turn("assistant", self.delta_buf)
         if self.delta_buf:
@@ -754,6 +782,8 @@ class AgentSession:
             self._set_state(AgentState.RESPONDING, "")
             self._log_chat_status(AgentState.RESPONDING)
             if event.text.strip():
+                self._ensure_turn_header()
+                self.last_assistant_text = event.text.strip()
                 self._append_row(render_assistant_markdown(event.text))
                 self._record_turn("assistant", event.text)
             return
@@ -761,6 +791,7 @@ class AgentSession:
         if isinstance(event, ToolCallEvent):
             self._finalize_thinking()
             self._flush_delta_buf()
+            self._ensure_turn_header()
             tool_state = AgentState.WRITING if event.is_edit else AgentState.EXECUTING
             self._last_chat_phase = tool_state
             self._set_state(tool_state, event.name)
@@ -777,9 +808,10 @@ class AgentSession:
                 self.tool_records.pop(0)
             self._emit("tools")
 
-            action_label = "Écriture" if event.is_edit else "Exécution"
+            action_label = "Write" if event.is_edit else "Run"
             row = Text()
-            row.append("  ⚙ ", style="dim #71717a")
+            row.append("│ ", style=f"dim {self._adapter_accent()}")
+            row.append("⚙ ", style="dim #71717a")
             row.append(f"{action_label} · ", style="dim #52525b")
             row.append(event.name, style="#71717a")
             if event.summary:
@@ -819,13 +851,14 @@ class AgentSession:
 
             has_more = "\n" in full_text or len(full_text) > 120
             row = Text()
+            row.append("│ ", style=f"dim {self._adapter_accent()}")
             if event.is_error:
-                row.append("  ✖ ", style="bold #f87171")
+                row.append("✖ ", style="bold #f87171")
                 row.append(f"{event.name} failed", style="#f87171")
                 if event.output_preview:
                     row.append(f": {event.output_preview}", style="#f87171")
             else:
-                row.append("  ↳ ", style="dim #52525b")
+                row.append("↳ ", style="dim #52525b")
                 row.append(event.name, style="dim #71717a")
                 if event.output_preview:
                     row.append(f" · {event.output_preview}", style="dim #52525b")
@@ -839,6 +872,8 @@ class AgentSession:
             self._finalize_thinking()
             self._flush_delta_buf()
             if event.fallback_text and event.fallback_text.strip():
+                self._ensure_turn_header()
+                self.last_assistant_text = event.fallback_text.strip()
                 self._append_row(render_assistant_markdown(event.fallback_text))
                 self._record_turn("assistant", event.fallback_text)
 
@@ -846,6 +881,8 @@ class AgentSession:
                 self.context_tokens = event.context_tokens
             if event.context_window is not None:
                 self.context_window = event.context_window
+            self.last_turn_tokens = event.total_tokens
+            self.last_turn_cost_usd = event.cost_usd
 
             parts: list[str] = []
             if event.duration_s is not None:
@@ -861,17 +898,23 @@ class AgentSession:
                     self.stats_label = " · ".join(stats_parts)
 
             is_err = event.status not in ("success", "SUCCESS")
+            accent = self._adapter_accent()
             row = Text()
+            if self._turn_header_emitted:
+                row.append("╰─ ", style="bold #f87171" if is_err else f"bold {accent}")
+            else:
+                row.append("  ", style="")
             if is_err:
-                row.append("  ✖ ", style="bold #f87171")
+                row.append("✖ ", style="bold #f87171")
                 row.append(event.status, style="bold #f87171")
                 if event.error:
                     row.append(f": {event.error}", style="#f87171")
             else:
-                row.append("  ✓ Done", style="dim #71717a")
+                row.append("✓ Done", style="dim #71717a")
                 if parts:
                     row.append(" · " + " · ".join(parts), style="dim #52525b")
             self._append_row(row)
+            self._turn_header_emitted = False
             self.last_turn_duration_s = (
                 event.duration_s
                 if event.duration_s is not None
@@ -895,7 +938,7 @@ class AgentSession:
             self.pending_permission = event
             self._last_chat_phase = AgentState.PERMISSION
             row = Text()
-            row.append("  ⏳ En attente d'approbation · ", style="dim #fbbf24")
+            row.append("  ⏳ Waiting for approval · ", style="dim #fbbf24")
             row.append(event.tool_name, style="#71717a")
             if event.summary:
                 row.append(f" ({event.summary})", style="dim #71717a")
@@ -910,7 +953,7 @@ class AgentSession:
             self.pending_question = event
             self._last_chat_phase = AgentState.PERMISSION
             row = Text()
-            row.append("  ❓ Question de l'agent · ", style="dim #fbbf24")
+            row.append("  ❓ Agent question · ", style="dim #fbbf24")
             row.append(f"{len(event.questions)} question(s)", style="#71717a")
             self._append_row(row)
             self._set_state(AgentState.PERMISSION, "question")
@@ -921,6 +964,9 @@ class AgentSession:
             if event.is_error:
                 self.append_note(event.raw_text or "Usage unavailable.", error=True)
             else:
+                self.last_usage_data = event.data
+                self.last_usage_raw = event.raw_text
+                self._emit("usage_report")
                 self.append_usage_card(
                     title=event.title,
                     data=event.data,

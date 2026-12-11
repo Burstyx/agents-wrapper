@@ -264,7 +264,7 @@ def render_usage_card(
         parts.append(summary_row)
 
     if not parts:
-        parts.append(Text("Aucune donnée d'usage disponible pour cette session.", style="#71717a"))
+        parts.append(Text("No usage data available for this session.", style="#71717a"))
 
     return Panel(
         Group(*parts),

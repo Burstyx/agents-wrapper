@@ -19,8 +19,8 @@ fi
 
 echo ""
 if command -v agwrap >/dev/null 2>&1; then
-    echo "✓ agwrap installé : $(command -v agwrap)"
+    echo "✓ agwrap installed: $(command -v agwrap)"
 else
-    echo "✓ agwrap installé dans ~/.local/bin/agwrap"
-    echo "Ajoute ~/.local/bin à ton PATH (ex: export PATH=\"\$HOME/.local/bin:\$PATH\") puis redémarre ton terminal."
+    echo "✓ agwrap installed in ~/.local/bin/agwrap"
+    echo "Add ~/.local/bin to your PATH (e.g. export PATH=\"\$HOME/.local/bin:\$PATH\") and restart your terminal."
 fi

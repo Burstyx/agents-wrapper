@@ -143,22 +143,22 @@ def _parse_timestamp(value: Any) -> float:
 
 
 def format_relative_time(ts: float) -> str:
-    """Format a POSIX timestamp as compact French relative age."""
+    """Format a POSIX timestamp as compact relative age."""
     if ts <= 0:
         return ""
     delta = max(0.0, time.time() - ts)
     if delta < 60:
-        return "à l'instant"
+        return "just now"
     if delta < 3600:
-        return f"il y a {int(delta // 60)}m"
+        return f"{int(delta // 60)}m ago"
     if delta < 86400:
-        return f"il y a {int(delta // 3600)}h"
+        return f"{int(delta // 3600)}h ago"
     if delta < 172800:
-        return "hier"
+        return "yesterday"
     if delta < 86400 * 14:
-        return f"il y a {int(delta // 86400)}j"
+        return f"{int(delta // 86400)}d ago"
     try:
-        return datetime.fromtimestamp(ts).strftime("%d/%m")
+        return datetime.fromtimestamp(ts).strftime("%m/%d")
     except Exception:
         return ""
 

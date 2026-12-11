@@ -156,6 +156,7 @@ DEFAULT_SETTINGS: dict[str, object] = {
     "screensaver_timeout": 120,
     "screensaver_scene": "orbit",
     "notifications_enabled": True,
+    "default_modes": {},
 }
 
 
@@ -172,6 +173,7 @@ def settings_file_path() -> Path:
 def load_settings() -> dict[str, object]:
     """Load persistent agwrap settings merged with DEFAULT_SETTINGS."""
     settings = dict(DEFAULT_SETTINGS)
+    settings["default_modes"] = {}
     path = settings_file_path()
     if not path.is_file():
         return settings
@@ -192,6 +194,11 @@ def load_settings() -> dict[str, object]:
     scene_val = raw.get("screensaver_scene")
     if isinstance(scene_val, str) and scene_val.strip():
         settings["screensaver_scene"] = scene_val.strip().lower()
+    dm = raw.get("default_modes")
+    if isinstance(dm, dict):
+        settings["default_modes"] = {
+            str(k): str(v) for k, v in dm.items() if isinstance(k, str) and isinstance(v, str) and v.strip()
+        }
     return settings
 
 
@@ -205,6 +212,12 @@ def save_settings(updates: dict[str, object]) -> dict[str, object]:
             merged[key] = max(10, int(val))
         elif key == "screensaver_scene" and isinstance(val, str) and val.strip():
             merged[key] = val.strip().lower()
+        elif key == "default_modes" and isinstance(val, dict):
+            cur = dict(merged.get("default_modes") or {}) if isinstance(merged.get("default_modes"), dict) else {}
+            for ak, mv in val.items():
+                if isinstance(ak, str) and isinstance(mv, str) and mv.strip():
+                    cur[ak] = mv.strip()
+            merged["default_modes"] = cur
     path = settings_file_path()
     try:
         path.parent.mkdir(parents=True, exist_ok=True)

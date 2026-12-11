@@ -33,16 +33,26 @@ class _ObsidianHeading(Heading):
         yield text
 
 
+from rich.padding import Padding
+
+
 class _ObsidianCodeBlock(CodeBlock):
-    """Dark syntax-highlighted code block with subtle language tag."""
+    """Dark syntax-highlighted code block with subtle language tag and hairline frame."""
 
     def __rich_console__(
         self, console: Console, options: ConsoleOptions
     ) -> RenderResult:
         code = str(self.text).rstrip()
-        if self.lexer_name and self.lexer_name != "text":
-            tag = Text(f"  {self.lexer_name}", style="#71717a")
-            yield tag
+        lang = (self.lexer_name or "code").strip() or "code"
+        if lang == "text":
+            lang = "code"
+        bar_len = max(12, min(48, options.max_width - len(lang) - 6))
+        top = Text()
+        top.append("┌ ", style="#3f3f46")
+        top.append(lang, style="bold #a1a1aa")
+        top.append(" " + "─" * bar_len, style="#27272a")
+        yield top
+
         syntax = Syntax(
             code,
             self.lexer_name or "text",
@@ -52,6 +62,10 @@ class _ObsidianCodeBlock(CodeBlock):
             padding=(0, 1),
         )
         yield syntax
+
+        bottom = Text()
+        bottom.append("└" + "─" * (bar_len + len(lang) + 2), style="#27272a")
+        yield bottom
 
 
 _INLINE_CODE_THEME = RichTheme({"markdown.code": "bold #c4b5fd"})
@@ -74,11 +88,12 @@ class ObsidianMarkdown(Markdown):
             yield from super().__rich_console__(console, options)
 
 
-def render_assistant_markdown(text: str) -> ObsidianMarkdown:
-    """Format an assistant Markdown string for RichLog rendering."""
+def render_assistant_markdown(text: str) -> Padding:
+    """Format an assistant Markdown string with left indentation for turn hierarchy."""
     cleaned = text.strip("\n")
-    return ObsidianMarkdown(
+    md = ObsidianMarkdown(
         cleaned,
         code_theme="monokai",
         style="#e4e4e7",
     )
+    return Padding(md, (0, 0, 0, 2))
