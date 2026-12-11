@@ -798,6 +798,18 @@ class AgentSession:
         if self._closed:
             return
 
+        if (
+            self.state == AgentState.IDLE
+            and self.turn_started_at is None
+            and isinstance(
+                event,
+                (ThinkingDeltaEvent, TextDeltaEvent, AssistantMessageEvent, ToolCallEvent),
+            )
+        ):
+            # Agent resumed by itself (e.g. a background task finished while idle).
+            self.turn_started_at = time.monotonic()
+            self.append_note("↻ Agent resumed on its own (background task finished)")
+
         if isinstance(event, SessionInitEvent):
             if event.model:
                 self.model = event.model
