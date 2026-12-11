@@ -3758,3 +3758,16 @@ async def test_banner_and_usage_card_show_real_quotas(tmp_path, monkeypatch) -> 
 
 
 
+
+
+def test_strip_agent_markup_removes_internal_xml_from_history() -> None:
+    from agwrap.history import strip_agent_markup
+
+    raw = (
+        "<system-reminder>be careful\nmulti line</system-reminder>\n"
+        "Fix the bug in src/app.py\n"
+        "<local-command-stdout>ok</local-command-stdout>"
+    )
+    assert strip_agent_markup(raw) == "Fix the bug in src/app.py"
+    assert strip_agent_markup("<command-name>/clear</command-name>") == ""
+    assert strip_agent_markup("keep <b>this</b> as is") == "keep <b>this</b> as is"

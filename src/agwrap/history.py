@@ -458,16 +458,51 @@ def _read_jsonl_head_tail(path: Path, head_bytes: int = 32_768, tail_bytes: int 
     return [*head_lines, *tail_lines]
 
 
+_NOISE_TAGS = (
+    "system-reminder",
+    "local-command-stdout",
+    "local-command-stderr",
+    "local-command-caveat",
+    "command-name",
+    "command-message",
+    "command-args",
+    "task-notification",
+    "user-prompt-submit-hook",
+    "ide_opened_file",
+    "ide_selection",
+    "bash-input",
+    "bash-stdout",
+    "bash-stderr",
+)
+_NOISE_BLOCK_RE = re.compile(
+    r"<(" + "|".join(re.escape(t) for t in _NOISE_TAGS) + r")(?:\s[^>]*)?>.*?</\1\s*>",
+    re.DOTALL | re.IGNORECASE,
+)
+_NOISE_STRAY_RE = re.compile(
+    r"</?(?:" + "|".join(re.escape(t) for t in _NOISE_TAGS) + r")(?:\s[^>]*)?>",
+    re.IGNORECASE,
+)
+
+
+def strip_agent_markup(text: str) -> str:
+    """Remove agent-internal XML blocks/tags (system reminders, command wrappers, etc.)."""
+    cleaned = _NOISE_BLOCK_RE.sub("", text)
+    cleaned = _NOISE_STRAY_RE.sub("", cleaned)
+    return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+
+
 def _extract_claude_message_text(content: Any) -> str:
     if isinstance(content, str):
-        return content.strip()
+        return strip_agent_markup(content)
     if isinstance(content, list):
         chunks: list[str] = []
         for block in content:
             if isinstance(block, dict) and block.get("type") == "text":
                 txt = block.get("text")
                 if isinstance(txt, str) and txt.strip():
-                    chunks.append(txt.strip())
+                    cleaned = strip_agent_markup(txt)
+                    if cleaned:
+                        chunks.append(cleaned)
         return "\n".join(chunks).strip()
     return ""
 
